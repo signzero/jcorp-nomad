@@ -288,7 +288,10 @@ static bool bsSerialRoom(size_t n) {
   const uint32_t need = (uint32_t)n + 32;
   const uint32_t half = (uint32_t)BACKSEAT_SERIAL_TXBUF / 2;
   size_t drvFree = 0;
-  if (uart_get_tx_buffer_free_size(UART_NUM_0, &drvFree) == ESP_OK && drvFree < half + need) return false;
+  // (the driver reports at most one item's worth, ~half the ring less 20, whenever the ring
+  // isn't empty, so asking it for half the ring on top of the write refused nearly every
+  // second write of a burst)
+  if (uart_get_tx_buffer_free_size(UART_NUM_0, &drvFree) == ESP_OK && drvFree < need) return false;
   bool ok;
   portENTER_CRITICAL(&g_bsTxMux);
   const uint32_t now = micros();
