@@ -1,0 +1,63 @@
+name: build-p4
+
+on:
+  push:
+    branches: ['backseat*']
+  pull_request:
+    branches: ['backseat*']
+
+jobs:
+  build:
+    name: NANO ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: default
+            defs: ''
+          - name: backseat0
+            defs: '-DBACKSEAT=0'
+          - name: bench
+            defs: '-DNOMAD_BENCH=1'
+    env:
+      NOMAD_BUILD_DIR: ${{ github.workspace }}/out/${{ matrix.name }}
+      NOMAD_EXTRA_DEFS: ${{ matrix.defs }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install arduino-cli
+        uses: arduino/setup-arduino-cli@v2
+
+      # The core and pinned libraries are versioned inside build-p4.sh, so key on it.
+      - name: Cache Arduino data and libraries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.arduino15
+            ~/Arduino/libraries
+          key: arduino-core-3.3.13-${{ hashFiles('firmware/build-p4.sh') }}
+          restore-keys: |
+            arduino-core-3.3.13-
+
+      - name: Install core 3.3.13 and pinned libraries
+        run: ./firmware/build-p4.sh --setup
+
+      - name: Build firmware and interface image
+        run: ./firmware/build-p4.sh --nano
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-nano-${{ matrix.name }}
+          path: |
+            out/${{ matrix.name }}/p4nano/*.bin
+            out/${{ matrix.name }}/p4nano/*.elf
+          if-no-files-found: error
+
+      - name: Upload interface image
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-image-nano-${{ matrix.name }}
+          path: out/${{ matrix.name }}/p4nano-ui/ui.littlefs.bin
+          if-no-files-found: error
