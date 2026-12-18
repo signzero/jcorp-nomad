@@ -42,6 +42,7 @@
 #include "LVGL_Driver.h"
 #include "ui.h" 
 #include "RGB_lamp.h"
+#include "NomadHeadless.h" // Backseat: no LVGL at all on a board with no screen (after ui.h)
 #include <SPIFFS.h>
 #include <Preferences.h>
 #include "esp_wifi.h"
@@ -61,6 +62,7 @@
 #include "usb_mode.h"
 #include "boot_mode.h" // library for firmware switching
 #include "freertos/idf_additions.h"   // xTaskCreatePinnedToCoreWithCaps / vTaskDeleteWithCaps
+#include "BackseatLog.h"   // Backseat: logs readable over WiFi, boot record. Before anything prints.
 
 
 struct BreakdownStats {
@@ -76,6 +78,18 @@ void handleRangeRequest(AsyncWebServerRequest *request);
 #ifndef NOMAD_MEDIA_SNDBUF
 #define NOMAD_MEDIA_SNDBUF 0     // max media socket send buffer in bytes, 0 leaves the core's 5,744
 #endif
+// The send-buffer switches (backseat_config.h, Section 3) as runtime values, so the bench
+// build can change them without a reflash (/bench/stream?cap=N&pool=N).
+static_assert(NOMAD_MEDIA_SNDBUF <= 65534, "NOMAD_MEDIA_SNDBUF: lwIP's send buffer is 16 bits here");
+static volatile uint32_t g_nomadSndCap = NOMAD_MEDIA_SNDBUF;
+static volatile uint32_t g_nomadSndPool = NOMAD_MEDIA_SNDBUF_POOL;
+// Send-buffer bytes granted to open films, out of g_nomadSndPool. Only the network task
+// touches it: granted in the range handler, returned in that reply's onDisconnect.
+static uint32_t g_nomadSndGranted = 0;
+// (a macro, not a function: a function this early in the sketch moves Arduino's generated
+// prototypes above the types they need)
+#define nomadSndGrantReturn(n) do { const uint32_t n_ = (n); \
+  g_nomadSndGranted = g_nomadSndGranted > n_ ? g_nomadSndGranted - n_ : 0; } while (0)
 #if NOMAD_BENCH
 static bool benchApplySndBuf(AsyncWebServerRequest *request);   // NomadBench.h
 static void benchApplyBootRadio();                               // NomadBench.h
@@ -263,6 +277,7 @@ volatile bool mediaStreamingActive = false; // Flag to indicate active media str
 volatile bool g_fwPausingMedia = false;      // Nomad is fetching new firmware: media waits (NomadFirmware.h)
 volatile unsigned long lastStreamIoMs = 0;  // last time a streaming request/fill touched the SD
 SemaphoreHandle_t sdMutex = NULL;
+#include "BackseatPrefetch.h"   // films read ahead on their own task (needs sdMutex, nomadCreateTask)
 #include <map>
 static uint32_t nextStreamId = 1;
 // NomadFile64 so streams can seek and size past 4 GB on exFAT. Move-only, like the
@@ -349,8 +364,8 @@ static inline size_t streamDmaFree() {
 // A slot older than MEDIA_SLOT_STALE_MS is reclaimed. That frees the count, not the
 // socket, so the worst case is letting one extra in for a while.
 //
-// 8 matches how many films play cleanly at once (see MAX_CLIENTS).
-static const int MEDIA_SLOTS = 8;
+// 8 matches how many films play cleanly at once (see MAX_CLIENTS). NOMAD_MEDIA_SLOTS.
+static const int MEDIA_SLOTS = NOMAD_MEDIA_SLOTS;
 static const uint32_t MEDIA_SLOT_STALE_MS = 10UL * 60UL * 1000UL;
 static portMUX_TYPE mediaSlotMux = portMUX_INITIALIZER_UNLOCKED;
 static volatile uint32_t mediaSlotStartMs[MEDIA_SLOTS] = {0};
@@ -596,7 +611,37 @@ static bool shouldSkipIndexingPath(const String &path) {
 // Ten is also about where media runs out. Total SD throughput is around 1 MB/s however
 // many readers share it, so about 8 films at 125 KB/s or 10 at 100 KB/s play cleanly.
 // This caps devices, one phone can pull several streams. The bottleneck is the card.
-#define MAX_CLIENTS 10
+// NOMAD_MAX_CLIENTS: 10 upstream, 8 for Backseat (backseat_config.h says why).
+#define MAX_CLIENTS NOMAD_MAX_CLIENTS
+
+// The tuning switches this build runs with (backseat_config.h, Section 3), plus the runtime
+// values the bench build can change, for /api/performance and /bench/stats.
+static String nomadTuningJson() {
+  String j = "{";
+  j += "\"backseat\":" + String((int)BACKSEAT);
+  j += ",\"bench\":" + String((int)NOMAD_BENCH);
+  j += ",\"mediaSndbuf\":" + String((unsigned)g_nomadSndCap);
+  j += ",\"mediaSndbufPool\":" + String((unsigned)g_nomadSndPool);
+  j += ",\"mediaSndbufGranted\":" + String((unsigned)g_nomadSndGranted);
+  j += ",\"sndbufDmaGuard\":" + String((int)NOMAD_SNDBUF_DMA_GUARD);
+  j += ",\"coreSndbuf\":" + String((unsigned)TCP_SND_BUF);
+  j += ",\"tcpMss\":" + String((unsigned)TCP_MSS);
+  j += ",\"alignedReads\":" + String(g_nomadAlignedReads ? "true" : "false");
+  j += ",\"prefetch\":" + nomadPrefetchJson();
+  j += ",\"raBytes\":" + String((unsigned)g_nomadRaBytes);
+  j += ",\"raBufferHeld\":" + String(g_nomadRaDma ? "true" : "false");
+  j += ",\"mediaSlots\":" + String((int)MEDIA_SLOTS);
+  j += ",\"maxClients\":" + String((int)MAX_CLIENTS);
+  j += ",\"streamDmaFloor\":" + String((unsigned)STREAM_DMA_FLOOR);
+  j += ",\"apChannel\":" + String((int)NOMAD_AP_CHANNEL);
+  j += ",\"apHt20\":" + String((int)NOMAD_AP_HT20);
+  j += ",\"apPsNone\":" + String((int)NOMAD_AP_PS_NONE);
+  j += ",\"apBeaconTu\":" + String((int)NOMAD_AP_BEACON_TU);
+  j += ",\"apDtim\":" + String((int)NOMAD_AP_DTIM);
+  j += ",\"apTxQdbm\":" + String((int)NOMAD_AP_TX_QDBM);
+  j += "}";
+  return j;
+}
 String encodeIndexName(const String &path);
 
 struct AdminSettings {
@@ -1682,6 +1727,12 @@ volatile uint32_t g_ulOffMask = 0, g_dlOffMask = 0;
 volatile uint32_t g_hiddenMask = 0;
 static const char *const kMenuPageNames[] = { "Movies", "Shows", "Music", "Books", "Gallery", "Files", "Games",
                                               "Maps", "Archive", "Translate", "Cookbook", "Workshop", "Chat" };
+// Backseat: the pages compiled out (backseat_config.h Section 1), as kMenuPages bits.
+static const uint32_t kFeatOffMask =
+    (NOMAD_FEAT_MUSIC ? 0 : 1u << 2) | (NOMAD_FEAT_BOOKS ? 0 : 1u << 3) | (NOMAD_FEAT_GALLERY ? 0 : 1u << 4) |
+    (NOMAD_FEAT_FILES ? 0 : 1u << 5) | (NOMAD_FEAT_GAMES ? 0 : 1u << 6) | (NOMAD_FEAT_MAPS ? 0 : 1u << 7) |
+    (NOMAD_FEAT_ARCHIVE ? 0 : 1u << 8) | (NOMAD_FEAT_TRANSLATE ? 0 : 1u << 9) |
+    (NOMAD_FEAT_COOKBOOK ? 0 : 1u << 10) | (NOMAD_FEAT_WORKSHOP ? 0 : 1u << 11) | (NOMAD_FEAT_CHAT ? 0 : 1u << 12);
 static uint32_t pageBit(const char *key) {
   for (size_t i = 0; i < sizeof(kMenuPages) / sizeof(kMenuPages[0]); ++i) if (!strcasecmp(key, kMenuPages[i])) return 1u << i;
   return 0;
@@ -1697,7 +1748,7 @@ static uint32_t pageBitForPath(const String &path) {
   strcpy(key, first.c_str());
   return pageBit(key);
 }
-bool guestWritesOffFor(const String &path) { return g_guestWritesOff || (g_ulOffMask & pageBitForPath(path)); }
+bool guestWritesOffFor(const String &path) { return g_guestWritesOff || ((g_ulOffMask | kFeatOffMask) & pageBitForPath(path)); }
 bool downloadsOffFor(const String &path) { return g_downloadsOff || (g_dlOffMask & pageBitForPath(path)); }
 void refreshUiFlags(const String &json) {
   JsonDocument doc;
@@ -1753,6 +1804,68 @@ static void sendPageOff(AsyncWebServerRequest *request, int idx) {
   AsyncWebServerResponse *r = request->beginResponse(403, "text/html", html);
   r->addHeader("Cache-Control", "no-store");
   request->send(r);
+}
+
+// Backseat: is this URL (or a path parameter) part of a feature compiled out? Its pages,
+// its folder on the card and its API answer 404, so nothing reaches it by address.
+static bool nomadFeatureOffPath(const String &url) {
+  if (url.length() < 2) return false;
+  String f = url;
+  f.toLowerCase();
+  if (kFeatOffMask) {
+    if (kFeatOffMask & pageBitForPath(f)) return true;           // /Games/..., /gallery, /chat
+    const int page = pageIndexForFile(f);                        // games.html, songs.html, ...
+    if (page >= 0 && (kFeatOffMask & (1u << page))) return true;
+  }
+  struct OffPrefix { bool off; const char *prefix; };
+  static const OffPrefix kOff[] = {
+    { !NOMAD_FEAT_BOOKS, "/epub" }, { !NOMAD_FEAT_BOOKS, "/pdf" }, { !NOMAD_FEAT_BOOKS, "/comic" },
+    { !NOMAD_FEAT_BOOKS, "/opds/" },
+    { !NOMAD_FEAT_GAMES, "/emulatorjs/" }, { !NOMAD_FEAT_GAMES, "/api/games-list" }, { !NOMAD_FEAT_GAMES, "/api/mp/" },
+    { !NOMAD_FEAT_MAPS, "/maps-basic" }, { !NOMAD_FEAT_MAPS, "/api/maps-list" },
+    { !NOMAD_FEAT_ARCHIVE, "/zimview/" }, { !NOMAD_FEAT_ARCHIVE, "/zim-sw.js" },
+    { !NOMAD_FEAT_ARCHIVE, "/api/archive-list" }, { !NOMAD_FEAT_ARCHIVE, "/api/zimserve" },
+    { !NOMAD_FEAT_CHAT, "/api/chat" },
+    { !NOMAD_FEAT_PARTY, "/api/party/" }, { !NOMAD_FEAT_PARTY, "/watch.html" },
+    { !NOMAD_FEAT_PARTY, "/games/watch together" },
+    { !NOMAD_FEAT_NET_UPDATE, "/api/update/" }, { !NOMAD_FEAT_NET_UPDATE, "/api/firmware/pull" },
+  };
+  for (const OffPrefix &o : kOff) if (o.off && f.startsWith(o.prefix)) return true;
+  return false;
+}
+
+// Middleware: runs for every request, before routes and the catch-all (which would
+// otherwise answer an unregistered API with the portal page). Only installed when
+// something is compiled out.
+static void nomadFeatureOffMiddleware(AsyncWebServerRequest *request, ArMiddlewareNext next) {
+  bool off = nomadFeatureOffPath(request->url());
+  // The admin's file browser may still list and tidy a folder whose feature is compiled
+  // out (a card made from the template has Books, Games and so on taking up room). Only
+  // the file-management routes, only for a signed-in admin; they serve no file contents.
+  // With no admin password set there is no admin to tell from a guest, so no exemption:
+  // set a password to tidy those folders over Wi-Fi.
+  const String &u = request->url();
+  const bool adminFiles = (u == "/listfiles" || u == "/delete" || u == "/rename" || u == "/mkdir") &&
+                          isAdminAuthRequired() && checkAdminAuth(request);
+  for (size_t i = 0, n = request->params(); !off && !adminFiles && i < n; ++i) {
+    const AsyncWebParameter *p = request->getParam(i);
+    if (p && !p->isFile() && nomadIsPathParam(p->name())) off = nomadFeatureOffPath(p->value());
+  }
+  if (off) { request->send(404, "text/plain", "Not found"); return; }
+  next();
+}
+
+// The menu keys compiled out, for GET /api/ui-config ("featuresOff"). "party" isn't a
+// menu page: it hides the Watch together buttons.
+static String nomadFeaturesOffJson() {
+  String j = "[";
+  for (size_t i = 0; i < sizeof(kMenuPages) / sizeof(kMenuPages[0]); ++i) {
+    if (!(kFeatOffMask & (1u << i))) continue;
+    if (j.length() > 1) j += ",";
+    j += String("\"") + kMenuPages[i] + "\"";
+  }
+  if (!NOMAD_FEAT_PARTY) j += j.length() > 1 ? ",\"party\"" : "\"party\"";
+  return j + "]";
 }
 
 void loadUiConfigFromSD() {
@@ -2848,7 +2961,18 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
     if (sdMutex) xSemaphoreGive(sdMutex);
   };
 
-  bool fileExists = SD_MMC.exists(filePath);
+  // 64-bit stat: fs::File::size() wraps at 4 GB, which would reject every range past it.
+  uint64_t fileSize = 0;
+  time_t fileMtime = 0;
+#if NOMAD_SD_SINGLE_LOOKUP
+  // Backseat: the stat is itself the lookup, so a file that's there costs one walk of its
+  // folders, not exists() and then the stat. A folder, a missing file or a failed lookup
+  // goes through upstream's checks below unchanged.
+  const bool statFirst = SD_MMC.fileStat64(filePath.c_str(), fileSize, fileMtime);
+#else
+  const bool statFirst = false;
+#endif
+  bool fileExists = statFirst || SD_MMC.exists(filePath);
   if (!fileExists) {
     // exists() also answers false when the lookup couldn't get a DMA bounce buffer,
     // which happens under load. Ask once more before believing it, a failed allocation
@@ -2876,10 +3000,7 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
     return;
   }
 
-  // 64-bit stat: fs::File::size() wraps at 4 GB, which would reject every range past it.
-  uint64_t fileSize = 0;
-  time_t fileMtime = 0;
-  SD_MMC.fileStat64(filePath.c_str(), fileSize, fileMtime);   // 0 for a folder or a missing file
+  if (!statFirst) SD_MMC.fileStat64(filePath.c_str(), fileSize, fileMtime);   // 0 for a folder or a missing file
   const String etag = nomadEtag(fileMtime, fileSize);
 
   if (fileSize == 0) {
@@ -3208,6 +3329,9 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
   // Per-response read-ahead (NomadReadAhead.h). Empty until the mode is on and a fill
   // needs it, freed with the response.
   auto raCache = std::make_shared<NomadReadAheadCache>();
+  // Background read-ahead for this reply (BackseatPrefetch.h). Empty until the reply has
+  // sent enough to be a film being watched; gone with the reply.
+  auto pfClient = std::make_shared<NomadPrefetchClient>();
   // The last byte this response promised. A Content-Length response can't stop short,
   // see the filler.
   const uint64_t lastByte = endByte;
@@ -3216,7 +3340,7 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
   AsyncWebServerResponse *response = request->beginResponse(
     mimeType,
     contentLength,
-    [streamId, streamPos, lastByte, streamFilePath, raCache](uint8_t *buffer, size_t maxLen, size_t index) -> size_t {
+    [streamId, streamPos, lastByte, streamFilePath, raCache, pfClient](uint8_t *buffer, size_t maxLen, size_t index) -> size_t {
       // busy mutex isnt end-of-data: returning 0 truncates the response, TRY_AGAIN retries later
       if (streamingFilesMutex && xSemaphoreTake(streamingFilesMutex, pdMS_TO_TICKS(150)) != pdTRUE) {
         return RESPONSE_TRY_AGAIN;
@@ -3263,7 +3387,16 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
       bool sdBusy = false;
       const uint64_t fillPos = *streamPos;
       const int64_t fillT0 = esp_timer_get_time();
-      if (g_nomadAlignedReads && g_nomadRaDma) {
+      // the read-ahead buffer is taken the first time a film needs it (fills all run on the
+      // network task, so two can't race for it); if it can't be had, the plain path below
+      // read-ahead first: if this reply's ring has the bytes, the fill is a copy and the
+      // card isn't touched from this task at all (any size, the 16 KB cap is for card reads)
+      const size_t pfGot = g_nomadPrefetch ? nomadPrefetchTake(*pfClient, streamFilePath, *streamPos, lastByte, buffer, maxLen) : 0;
+      if (!pfGot && g_nomadAlignedReads && !g_nomadRaDma && !g_nomadRaTried) nomadReadAheadEnsureBuffer();
+      if (pfGot) {
+        bytesRead = pfGot;
+        *streamPos += bytesRead;
+      } else if (g_nomadAlignedReads && g_nomadRaDma) {
         // aligned multi-sector reads into the DMA buffer, served from this response's cache
         bytesRead = nomadReadAheadFill(*raCache, file, *streamPos, buffer, toRead, sdMutex, sdBusy);
         *streamPos += bytesRead;
@@ -3279,6 +3412,8 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
       } else {
         sdBusy = true;  // transient: retry this fill later, don't truncate
       }
+      if (!pfGot && bytesRead && g_nomadPrefetch)
+        nomadPrefetchAdvance(*pfClient, streamFilePath, *streamPos, bytesRead, lastByte);
       // Hand the handle back once this response has sent its range, so the next chunk
       // rejoins it instead of opening a second one. A response that dies early never gets
       // here, its handle is freed by going quiet (STREAM_BUSY_QUIET_MS).
@@ -3342,10 +3477,14 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
   // position as their progress
   const uint32_t actId = (isMediaStream || download)
       ? nomadActNote(request, filePath, fileSize, endByte, download, streamPos) : 0;
+  // what this reply was granted from the send-buffer budget, handed back when it closes
+  auto sndGrant = std::make_shared<uint32_t>(0);
   {
     const uint32_t token = slot.token;
     const int held = slot.release();   // -1 with no slot, which mediaSlotGive ignores
-    request->onDisconnect([held, token, actId, request, streamId]() {
+    request->onDisconnect([held, token, actId, request, streamId, sndGrant]() {
+      nomadSndGrantReturn(*sndGrant);
+      *sndGrant = 0;
       mediaSlotGive(held, token);
       nomadActGone(actId, request);
       streamReplyDone(streamId);
@@ -3353,14 +3492,34 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
   }
   // A bigger send window makes one viewer a lot faster, but every byte of it is internal
   // DMA memory. Films split about 40 KB evenly (capped at NOMAD_MEDIA_SNDBUF each), and
-  // past that fall back to the core's 5,744 B, so the card reads keep the memory they need
+  // past that fall back to the core's 5,744 B, so the card reads keep the memory they need.
+  // Pool and cap are switches (NOMAD_MEDIA_SNDBUF_POOL, NOMAD_MEDIA_SNDBUF).
 #if NOMAD_BENCH
   if (!benchApplySndBuf(request))
 #endif
   {
-    const int films = inFlightMediaResponses > 0 ? inFlightMediaResponses : 1;
-    uint32_t share = (40u * 1024u) / (uint32_t)films;
-    if (share > NOMAD_MEDIA_SNDBUF) share = NOMAD_MEDIA_SNDBUF;
+    int films = inFlightMediaResponses > 0 ? inFlightMediaResponses : 1;
+#if NOMAD_SNDBUF_DMA_GUARD
+    // A share is set once, when its film starts, and never shrinks. Dividing by the films
+    // open at that moment gave the first few the full cap each and let the total run to
+    // slots x cap. So divide by at least the number of films planned for, and keep a
+    // running total so the windows together never exceed the pool.
+    if (films < NOMAD_SNDBUF_PLAN_FILMS) films = NOMAD_SNDBUF_PLAN_FILMS;
+#endif
+    uint32_t share = g_nomadSndPool / (uint32_t)films;
+    if (share > g_nomadSndCap) share = g_nomadSndCap;
+#if NOMAD_SNDBUF_DMA_GUARD
+    const uint32_t left = g_nomadSndPool > g_nomadSndGranted ? g_nomadSndPool - g_nomadSndGranted : 0;
+    if (share > left) share = left;
+    // whole segments (a part segment left over goes out as a short frame of its own), and
+    // no raise at all while DMA memory is short: the card and the radio link need it more
+    share -= share % TCP_MSS;
+    if (share > 5744 && streamDmaFree() < STREAM_DMA_FLOOR + share) share = 0;
+    // the budget is for films and downloads: a cover or a page asset through this handler
+    // is gone in a moment and keeps the core's window
+    if (!(isMediaStream || download)) share = 0;
+    if (share > 5744) { *sndGrant = share; g_nomadSndGranted += share; }
+#endif
     nomadRaiseSndBuf(request, share > 5744 ? share : 0);
   }
   request->send(response);
@@ -3767,15 +3926,18 @@ static SemaphoreHandle_t g_menuLock = nullptr;
 // Work the answer out again. Runs from loop() every 30 s, so a phone asking gets the kept
 // one (a fresh look can take over a second, depending on what else the card is doing).
 static bool menuFeaturesRefresh(uint32_t waitMs) {
-  if (sdMutex && xSemaphoreTake(sdMutex, pdMS_TO_TICKS(waitMs)) != pdTRUE) return false;
+  // Backseat: a tile compiled out is false without a look at the card, and with all six
+  // out the card isn't touched at all
+  const bool look = NOMAD_FEAT_ARCHIVE || NOMAD_FEAT_MAPS || NOMAD_FEAT_TRANSLATE || NOMAD_FEAT_COOKBOOK || NOMAD_FEAT_WORKSHOP;
+  if (look && sdMutex && xSemaphoreTake(sdMutex, pdMS_TO_TICKS(waitMs)) != pdTRUE) return false;
   // Games shows whenever this firmware answers: Play Together works with no ROMs
-  const String j = String("{\"archive\":") + (menuDirHas("/Archive", MENU_ZIM) ? "true" : "false") +
-                   ",\"games\":true" +
-                   ",\"maps\":" + (menuDirHas("/Maps", MENU_MAP) ? "true" : "false") +
-                   ",\"translate\":" + (menuTranslatePacks() ? "true" : "false") +
-                   ",\"cookbook\":" + (menuDirHas("/Cookbook", MENU_ANY) ? "true" : "false") +
-                   ",\"workshop\":" + (menuDirHas("/Workshop", MENU_ANY) ? "true" : "false") + "}";
-  if (sdMutex) xSemaphoreGive(sdMutex);
+  const String j = String("{\"archive\":") + (NOMAD_FEAT_ARCHIVE && menuDirHas("/Archive", MENU_ZIM) ? "true" : "false") +
+                   ",\"games\":" + (NOMAD_FEAT_GAMES ? "true" : "false") +
+                   ",\"maps\":" + (NOMAD_FEAT_MAPS && menuDirHas("/Maps", MENU_MAP) ? "true" : "false") +
+                   ",\"translate\":" + (NOMAD_FEAT_TRANSLATE && menuTranslatePacks() ? "true" : "false") +
+                   ",\"cookbook\":" + (NOMAD_FEAT_COOKBOOK && menuDirHas("/Cookbook", MENU_ANY) ? "true" : "false") +
+                   ",\"workshop\":" + (NOMAD_FEAT_WORKSHOP && menuDirHas("/Workshop", MENU_ANY) ? "true" : "false") + "}";
+  if (look && sdMutex) xSemaphoreGive(sdMutex);
   xSemaphoreTake(g_menuLock, portMAX_DELAY);
   g_menuJson = j;
   g_menuAt = millis();
@@ -4393,7 +4555,14 @@ bool refreshCachedTotalsFromStat(uint64_t &outStatUsedBytes, uint32_t mutexTimeo
   const unsigned long USED_BYTES_TTL_MS = 5UL * 60UL * 1000UL;
   uint64_t used;
   bool expensive = SD_MMC.isExFat();
-  if (!expensive || !haveUsedBytes || (millis() - lastUsedMs) >= USED_BYTES_TTL_MS) {
+#if NOMAD_USED_SCAN_WAITS_FOR_FILMS
+  // Backseat: not while a film is being served. The walk holds the volume lock the films'
+  // card reads need, so the figure from before is kept until they stop.
+  const bool holdOff = expensive && haveUsedBytes && mediaStreamingActive;
+#else
+  const bool holdOff = false;
+#endif
+  if (!holdOff && (!expensive || !haveUsedBytes || (millis() - lastUsedMs) >= USED_BYTES_TTL_MS)) {
     used = SD_MMC.usedBytes();
     lastUsedBytes = used;
     lastUsedMs = millis();
@@ -5060,7 +5229,7 @@ void startNetwork() {
     webLogf("info", "Starting WiFi Access Point with SSID: '%s'", settings.wifiSSID.c_str());
     WiFi.onEvent(nomadWiFiEvent);   // the client count comes from here, not from polling
     WiFi.mode(WIFI_AP);
-    WiFi.softAP(settings.wifiSSID.c_str(), settings.wifiPassword.c_str(), 1, 0, MAX_CLIENTS);
+    WiFi.softAP(settings.wifiSSID.c_str(), settings.wifiPassword.c_str(), NOMAD_AP_CHANNEL, 0, MAX_CLIENTS);
     {
       // Read back what the driver actually accepted rather than trusting the request.
       wifi_config_t apConf;
@@ -5076,6 +5245,31 @@ void startNetwork() {
     // neighbours sit, and phones mostly refuse 40 MHz on 2.4 GHz anyway. 20 MHz was faster
     // in testing.
     esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
+#endif
+#if NOMAD_AP_PS_NONE || NOMAD_AP_BEACON_TU || NOMAD_AP_DTIM || NOMAD_AP_TX_QDBM
+    {
+      // Hotspot radio switches (backseat_config.h, Section 3), each an ESP-Hosted RPC to the
+      // C6. Nobody has joined yet, so a config change can't strand a client.
+      String apLog;
+#if NOMAD_AP_PS_NONE
+      apLog += String(" ps=none:") + esp_err_to_name(esp_wifi_set_ps(WIFI_PS_NONE));
+#endif
+#if NOMAD_AP_BEACON_TU || NOMAD_AP_DTIM
+      wifi_config_t apTune = {};
+      esp_err_t apErr = esp_wifi_get_config(WIFI_IF_AP, &apTune);
+      if (apErr == ESP_OK) {
+        if (NOMAD_AP_BEACON_TU) apTune.ap.beacon_interval = NOMAD_AP_BEACON_TU;
+        if (NOMAD_AP_DTIM) apTune.ap.dtim_period = NOMAD_AP_DTIM;
+        apErr = esp_wifi_set_config(WIFI_IF_AP, &apTune);
+      }
+      apLog += String(" beacon/dtim:") + esp_err_to_name(apErr);
+#endif
+#if NOMAD_AP_TX_QDBM
+      apLog += String(" txq:") + esp_err_to_name(esp_wifi_set_max_tx_power((int8_t)NOMAD_AP_TX_QDBM));
+#endif
+      Serial.printf("[AP] tuning:%s\n", apLog.c_str());
+      webLogf("info", "Hotspot tuning:%s", apLog.c_str());
+    }
 #endif
 #if NOMAD_BENCH
     benchApplyBootRadio();               // a radio state stored by /bench/radio?persist=1
@@ -5095,9 +5289,11 @@ void startNetwork() {
 
   // DLNA discovery. The HTTP routes are registered with the rest of the server, this
   // binds the SSDP multicast listener on whichever netif just came up.
+#if NOMAD_FEAT_DLNA
   dlnaSetEnabled(settings.dlnaEnabled && !g_safeMode);   // safe mode: TV support waits for a normal start
   dlnaRestart();
   webLogf("info", "DLNA TV support %s", settings.dlnaEnabled && !g_safeMode ? "enabled" : "disabled");
+#endif
 
   // hand the boot screen back to the rest of setup()
   lv_textarea_set_text(ui_MediaGen, "Booting...");
@@ -5182,6 +5378,8 @@ void triggerIndexingIfNeeded(const String& filePath) {
 
 void indexWorkerTask(void *param) {
   const char *buckets[] = { "/Shows", "/Music", "/Movies", "/Books", "/Gallery", "/Files", "/Games", "/Cookbook", "/Workshop", "/", NULL };
+  // Backseat: a bucket whose feature is compiled out isn't indexed (backseat_config.h)
+  { int w = 0; for (int r = 0; buckets[r]; ++r) if (!nomadFeatureOffPath(buckets[r])) buckets[w++] = buckets[r]; buckets[w] = NULL; }
 
   bool queuedIndexingMsgActive = false;
   unsigned long lastQueuedLvglMsg = 0;
@@ -5795,6 +5993,41 @@ String getMimeType(const String &path) {
 // the test is equality. A card file's body is read by NomadPageBody.h.
 // gzSibling: send filePath + ".gz" as filePath, with Content-Encoding: gzip.
 #include "NomadPageBody.h"
+#if NOMAD_UI_GZIP
+// Does this request take a gzip body? "gzip;q=0" is a refusal; no header, or one without
+// gzip, gets the plain file ("*" isn't read as a yes: plain is always acceptable).
+static bool nomadAcceptsGzip(AsyncWebServerRequest *request) {
+    if (!request->hasHeader("Accept-Encoding")) return false;
+    String ae = request->header("Accept-Encoding");
+    ae.toLowerCase();
+    const int at = ae.indexOf("gzip");
+    if (at < 0) return false;
+    const int comma = ae.indexOf(',', at);
+    String item = ae.substring(at, comma < 0 ? ae.length() : comma);
+    item.replace(" ", "");
+    const int q = item.indexOf(";q=");
+    return q < 0 || item.substring(q + 3).toFloat() > 0.0f;
+}
+// A flash file's ETag: the image's build id and the stamp of what flash holds (NomadUI.h),
+// so it's known without opening the file. The gzip copy is another representation and
+// gets its own. Before a first image ("" id) the stamp alone still follows every change.
+static String nomadUiEtag(bool gz) {
+    char stamp[12];
+    snprintf(stamp, sizeof(stamp), "-%08x", (unsigned)nomadUiStamp());
+    return "\"ui" + String(nomadUiVersion()) + stamp + (gz ? "g\"" : "\"");
+}
+// "?v=...-h1a2b3c4d" (or "?v=h1a2b3c4d"): build-p4.sh put the file's own hash in the URL,
+// so this URL can never mean other bytes. Not once the updater has replaced files under
+// pages that still carry the old hashes (the id then ends "+uN").
+static bool nomadUiHashTagged(AsyncWebServerRequest *request) {
+    if (!request->hasParam("v") || !nomadUiVersion()[0] || strstr(nomadUiVersion(), "+u")) return false;
+    const String &v = request->getParam("v")->value();
+    const int n = v.length();
+    if (n < 9 || v[n - 9] != 'h' || (n > 9 && v[n - 10] != '-')) return false;
+    for (int i = n - 8; i < n; i++) if (!isxdigit((unsigned char)v[i])) return false;
+    return true;
+}
+#endif
 static void sendSdFile(AsyncWebServerRequest *request, const String &filePath, const String &mime,
                        const char *cacheControl, bool cors = false, bool gzSibling = false) {
     if (mime == "text/html") {
@@ -5812,6 +6045,28 @@ static void sendSdFile(AsyncWebServerRequest *request, const String &filePath, c
         request->send(404, "text/plain", "File not found");
         return;
     }
+#if NOMAD_UI_GZIP
+    // Interface delivery (backseat_config.h, Section 7). What a flash file is sent as, its
+    // ETag and its caching are all known from RAM, so "nothing changed" is answered here:
+    // no file opened, and so before the memory floor below.
+    const bool hasGz = fromFlash && nomadUiHas(filePath + ".gz");
+    bool gzFlash = hasGz && nomadAcceptsGzip(request);
+    if (fromFlash && mime != "text/html" && nomadUiHashTagged(request))
+        // A day, not the customary year: the tag is trusted on its shape, not checked
+        // against the file, so after a partial interface update or a reflash to an older
+        // image a phone could otherwise keep a stale script for as long as this says.
+        cacheControl = "public, max-age=86400";
+    if (fromFlash && request->hasHeader("If-None-Match") &&
+        request->getHeader("If-None-Match")->value() == nomadUiEtag(gzFlash)) {
+        AsyncWebServerResponse *r = request->beginResponse(304);
+        r->addHeader("ETag", nomadUiEtag(gzFlash));
+        r->addHeader("Cache-Control", cacheControl);
+        if (hasGz) r->addHeader("Vary", "Accept-Encoding");
+        if (cors) r->addHeader("Access-Control-Allow-Origin", "*");
+        request->send(r);
+        return;
+    }
+#endif
 #if CONFIG_IDF_TARGET_ESP32P4
     // Opening any file takes a newlib lock out of internal RAM, and that allocation aborts
     // instead of failing, so stuck readers on flash pages can reset the board. This is the
@@ -5828,6 +6083,14 @@ static void sendSdFile(AsyncWebServerRequest *request, const String &filePath, c
     time_t mtime = 0;
     bool ok;
     if (fromFlash) {
+#if NOMAD_UI_GZIP
+        // the gzip copy if this browser takes it; should it not open, the plain file
+        if (gzFlash) {
+            f = nomadUiFS(filePath).open(filePath + ".gz", FILE_READ);
+            if (!f || f.isDirectory()) { if (f) f.close(); gzFlash = false; }
+        }
+        if (!gzFlash)
+#endif
         f = nomadUiFS(filePath).open(filePath, FILE_READ);
         ok = f && !f.isDirectory();
         size = ok ? f.size() : 0;
@@ -5849,8 +6112,12 @@ static void sendSdFile(AsyncWebServerRequest *request, const String &filePath, c
     // A page in flash carries the image's id as well. The image's files can all have the
     // same build-time stamps, and an interface update rewrites the id (NomadUI.h), so a
     // same-size edit still reads as changed.
+#if NOMAD_UI_GZIP
+    const String etag = fromFlash ? nomadUiEtag(gzFlash) : nomadEtag(mtime, size);
+#else
     const String etag = fromFlash ? "\"ui" + String(nomadUiVersion()) + "-" + nomadEtag(mtime, size).substring(1)
                                   : nomadEtag(mtime, size);
+#endif
 
     if (request->hasHeader("If-None-Match") && request->getHeader("If-None-Match")->value() == etag) {
         if (f) f.close();
@@ -5867,6 +6134,9 @@ static void sendSdFile(AsyncWebServerRequest *request, const String &filePath, c
         return;
     }
 
+    // From flash: f may be the "<name>.gz" copy. Given a File whose own name ends in .gz
+    // under a path that doesn't, the library adds Content-Encoding: gzip itself and keeps
+    // the Content-Type passed here (AsyncFileResponse, WebResponses.cpp).
     AsyncWebServerResponse *response = fromFlash ? request->beginResponse(f, filePath, mime.c_str())
                                                  : nomadPageResponse(request, cardPath, mime, size);
     // Same OOM guard as the streaming path
@@ -5883,6 +6153,9 @@ static void sendSdFile(AsyncWebServerRequest *request, const String &filePath, c
     // no Accept-Ranges here, the library already sends "none" and this reply is always
     // the whole file
     if (gzSibling) response->addHeader("Content-Encoding", "gzip");
+#if NOMAD_UI_GZIP
+    if (hasGz) response->addHeader("Vary", "Accept-Encoding");
+#endif
     usageNoteSent(size);
     if (cors) response->addHeader("Access-Control-Allow-Origin", "*");
     request->send(response);
@@ -5896,6 +6169,20 @@ static bool nomadOnlyGzSibling(const String &path) {
   const bool gz = !SD_MMC.exists(path) && SD_MMC.exists(path + ".gz");
   if (sdMutex) xSemaphoreGive(sdMutex);
   return gz;
+}
+
+// The landing page a captive-portal probe or an unknown URL gets (index.html, or
+// appleindex.html). no-cache: a cached copy of the portal page is how phones keep showing a
+// stale landing screen. With NOMAD_UI_GZIP it goes the way every page does (gzip when the
+// request takes it, an ETag, a 304); otherwise as upstream sends it.
+static void sendUiLanding(AsyncWebServerRequest *request, const char *page) {
+#if NOMAD_UI_GZIP
+    sendSdFile(request, page, "text/html", "no-cache");
+#else
+    AsyncWebServerResponse *r = request->beginResponse(nomadUiFS(page), page, "text/html");
+    r->addHeader("Cache-Control", "no-cache");
+    request->send(r);
+#endif
 }
 
 void serveProtectedFile(AsyncWebServerRequest *request, const String& filePath) {
@@ -5917,6 +6204,7 @@ void serveProtectedFile(AsyncWebServerRequest *request, const String& filePath) 
 #include "NomadStorageHealth.h"   // the card: who made it, read errors since boot, a quick read check
 #include "NomadFirmware.h"   // new firmware over the air or from a file, checked, with a way back
 #include "NomadSupport.h"    // safe mode after repeated crashes, and the support file's build/crash part
+#include "BackseatStability.h"   // Backseat: watchdogs, self-healing, /health, /logs
 #include "NomadParty.h"      // watch together: a host, a code, everyone at the same moment, and voting
 #include "NomadZimServe.h"  // archive pages served from the ZIM by Nomad, for phones without a service worker
 #include "NomadChat.h"      // the chat page's messages: numbered as they arrive, kept in PSRAM, logged to /.chat
@@ -5944,6 +6232,8 @@ struct NomadUpload {
   const char *failMsg = "";
 };
 static std::map<AsyncWebServerRequest *, NomadUpload> g_uploads;
+// for the Backseat supervisor: only sized, never walked, so it takes no lock
+static bool nomadUploadsActive() { return !g_uploads.empty(); }
 
 // .<name>.<total>.nomad-part: hidden, so no index or listing shows it, and tied to the
 // size, so a different file under the same name never resumes onto it
@@ -6236,6 +6526,7 @@ static void nomadFsSelfTest() {
 void setup() {
     Serial.begin(115200);
     delay(100);
+    bsEarlyBoot();         // Backseat: boot record, log capture (BackseatLog.h)
     nomadFirmwareBoot();   // new firmware proving itself, or the result of going back
     nomadSafeBoot();       // count crash restarts, safe mode at three in a row, read the stored crash
     Serial.println("=== Booting Nomad (debug) ===");
@@ -6268,7 +6559,7 @@ void setup() {
 
     if (get_boot_mode() == USB_MODE) {
       clear_boot_mode();    // next boot will go back to MEDIA
-#if NOMAD_HAS_USB_MSC_DEV
+#if NOMAD_HAS_USB_MSC_DEV && NOMAD_FEAT_USB_MSC_DEV
       // disk first, display second: the host starts mounting the moment the
       // MSC LUN is ready, so every millisecond before usb_setup() is wait time
 #if NOMAD_HAS_NATIVE_BT
@@ -6378,6 +6669,7 @@ nomadFsSelfTest();   // test builds only, see the function
       }
     }
 
+#if NOMAD_USE_LVGL   // headless: no queue, no lock, lvglSendMsg() and LvglLock do nothing
     if (!lvglQueue) {
       lvglQueue = xQueueCreate(4, sizeof(LvglMsg));
       if (!lvglQueue) {
@@ -6388,6 +6680,7 @@ nomadFsSelfTest();   // test builds only, see the function
     }
 
     if (!lvglMutex) lvglMutex = xSemaphoreCreateRecursiveMutex();
+#endif
     if (!g_taskReapQueue) g_taskReapQueue = xQueueCreate(8, sizeof(TaskHandle_t));
 
     // make the log mutex before the web server comes up so log writers cant race the reader
@@ -6428,6 +6721,7 @@ nomadFsSelfTest();   // test builds only, see the function
     }
 
     if (!g_fsJobMutex) g_fsJobMutex = xSemaphoreCreateMutex();
+#if NOMAD_FEAT_GAMES
     if (!gameMutex) {
       gameMutex = xSemaphoreCreateMutex();
       if (!gameMutex) {
@@ -6436,6 +6730,7 @@ nomadFsSelfTest();   // test builds only, see the function
         Serial.println("[MP] gameMutex created");
       }
     }
+#endif
 
     // config writer: keeps settings and admin config writes off async_tcp
     if (!uiCfgMutex) uiCfgMutex = xSemaphoreCreateMutex();
@@ -6630,8 +6925,10 @@ nomadFsSelfTest();   // test builds only, see the function
     delay(2000);
     // Captive DNS already started by startNetwork() (hotspot only, never on a home network)
     //OPDS Endpoint (still needs fixing)
+#if NOMAD_FEAT_BOOKS
     server.on("/opds/root.xml", HTTP_GET, handleOPDSRoot);
     server.on("/opds/books.xml", HTTP_GET, handleOPDSBooks);
+#endif
     //.m3u playlist endpoint NEEDS UPDATE, very outdated
     server.on("/playlist.m3u", HTTP_GET, [](AsyncWebServerRequest *request){
         // walks three buckets, so it needs the SD lock like every other reader
@@ -6717,7 +7014,9 @@ nomadFsSelfTest();   // test builds only, see the function
 
     // DLNA/UPnP MediaServer lives in NomadDLNA.cpp: SSDP discovery, device description
     // and ContentDirectory Browse fed by the NDJSON indexes.
+#if NOMAD_FEAT_DLNA
     dlnaRegisterRoutes(server);
+#endif
 
     // Set LED mode: solid (0), rainbow (1), etc.
     server.on("/led/onoff", HTTP_POST, [](AsyncWebServerRequest *request){},
@@ -6857,15 +7156,24 @@ nomadFsSelfTest();   // test builds only, see the function
 
 
     // Advanced-content manifest (ZIMs today; ROMs/map tiles later (hopes and prayers)).
+#if NOMAD_FEAT_ARCHIVE
     server.on("/api/archive-list", HTTP_GET, handleArchiveList);
+#endif
+#if NOMAD_FEAT_GAMES
     server.on("/api/games-list", HTTP_GET, handleGamesList);
+#endif
+#if NOMAD_FEAT_MAPS
     server.on("/api/maps-list", HTTP_GET, handleMapsList);
+#endif
 
+#if NOMAD_FEAT_GAMES
     // Multiplayer (HTTP polling, see the MpRoom store + handlers above for the design notes).
     server.on("/api/mp/create", HTTP_POST, [](AsyncWebServerRequest *request){}, NULL, handleMpCreate);
     server.on("/api/mp/join", HTTP_POST, [](AsyncWebServerRequest *request){}, NULL, handleMpJoin);
     server.on("/api/mp/move", HTTP_POST, [](AsyncWebServerRequest *request){}, NULL, handleMpMove);
     server.on("/api/mp/state", HTTP_GET, handleMpState);
+#endif
+#if NOMAD_FEAT_ARCHIVE
     server.on("/Archive", HTTP_OPTIONS, [](AsyncWebServerRequest *request){
         AsyncWebServerResponse *response = request->beginResponse(204, "text/plain", "");
         response->addHeader("Access-Control-Allow-Origin", "*");
@@ -6874,6 +7182,7 @@ nomadFsSelfTest();   // test builds only, see the function
         response->addHeader("Access-Control-Max-Age", "86400"); // optional: cache preflight for 1 day
         request->send(response);
     });
+#endif
    // Serve /assets/* with correct MIME types & headers
     server.on("/assets/*", HTTP_GET, [](AsyncWebServerRequest *request){
       String url = request->url(); // e.g. "/assets/foliate/vendor/pdf.mjs"
@@ -6901,16 +7210,12 @@ nomadFsSelfTest();   // test builds only, see the function
     // of the portal page is how phones keep showing a stale landing screen
     server.on("/hotspot-detect.html", HTTP_GET, [](AsyncWebServerRequest *request) {
         Serial.println("Apple captive portal request detected, serving appleindex.html");
-        AsyncWebServerResponse *r = request->beginResponse(nomadUiFS("/appleindex.html"), "/appleindex.html", "text/html");
-        r->addHeader("Cache-Control", "no-cache");
-        request->send(r);
+        sendUiLanding(request, "/appleindex.html");
     });
 
     server.on("/generate_204", HTTP_GET, [](AsyncWebServerRequest *request) {
         Serial.println("Android/NORMAL captive portal request detected, serving index.html");
-        AsyncWebServerResponse *r = request->beginResponse(nomadUiFS("/index.html"), "/index.html", "text/html");
-        r->addHeader("Cache-Control", "no-cache");
-        request->send(r);
+        sendUiLanding(request, "/index.html");
     });
     // the rest of the OS/browser connectivity probe paths. serving the portal page
     // instead of the expected token is what flips each one into "sign in to network".
@@ -6930,9 +7235,7 @@ nomadFsSelfTest();   // test builds only, see the function
       for (const auto &p : kProbePaths) {
         const char *page = p.apple ? "/appleindex.html" : "/index.html";
         server.on(p.path, HTTP_GET, [page](AsyncWebServerRequest *request) {
-          AsyncWebServerResponse *r = request->beginResponse(nomadUiFS(page), page, "text/html");
-          r->addHeader("Cache-Control", "no-cache");
-          request->send(r);
+          sendUiLanding(request, page);
         });
       }
     }
@@ -6969,6 +7272,7 @@ nomadFsSelfTest();   // test builds only, see the function
       for (const auto &route : kPageRoutes) {
         String filePath = String(route.file);
         String aliasPath = String("/") + route.alias;
+        if (nomadFeatureOffPath(aliasPath) || nomadFeatureOffPath(filePath)) continue;   // Backseat: compiled out
         server.on(filePath.c_str(), HTTP_GET, [filePath](AsyncWebServerRequest *request) { serveProtectedFile(request, filePath); });
         server.on(aliasPath.c_str(), HTTP_GET, [filePath](AsyncWebServerRequest *request) { serveProtectedFile(request, filePath); });
       }
@@ -7052,17 +7356,13 @@ nomadFsSelfTest();   // test builds only, see the function
     // home network a mistyped URL should get the normal landing page)
     if (!g_staMode && userAgent.length()) {
         if (userAgent.indexOf("iPhone") >= 0 || userAgent.indexOf("iPad") >= 0 || userAgent.indexOf("Macintosh") >= 0) {
-            AsyncWebServerResponse *r = request->beginResponse(nomadUiFS("/appleindex.html"), "/appleindex.html", "text/html");
-            r->addHeader("Cache-Control", "no-cache");
-            request->send(r);
+            sendUiLanding(request, "/appleindex.html");
             return;
         }
     }
 
     {
-      AsyncWebServerResponse *r = request->beginResponse(nomadUiFS("/index.html"), "/index.html", "text/html");
-      r->addHeader("Cache-Control", "no-cache");
-      request->send(r);
+      sendUiLanding(request, "/index.html");
     }
 });
     // /Gallery and /Files are served from onNotFound, don't use serveStatic for them:
@@ -7467,6 +7767,16 @@ server.on("/api/ui-config", HTTP_GET, [](AsyncWebServerRequest *request){
     copy = g_uiConfigJson;
     if (uiCfgMutex) xSemaphoreGive(uiCfgMutex);
   }
+#if NOMAD_UI_FEATURES_OFF
+  // Backseat: what is compiled out, for the pages to hide. Added here, never stored.
+  if (copy.startsWith("{")) {
+    const String off = nomadFeaturesOffJson();
+    if (off.length() > 2) {
+      copy.trim();
+      copy = String("{\"featuresOff\":") + off + (copy.length() > 2 ? "," : "") + copy.substring(1);
+    }
+  }
+#endif
   AsyncWebServerResponse *r = request->beginResponse(200, "application/json", copy);
   r->addHeader("Cache-Control", "no-cache, no-store");
   request->send(r);
@@ -7594,7 +7904,9 @@ server.on("/settings", HTTP_POST, [](AsyncWebServerRequest *request){
   if (doc.containsKey("autoGenerateMedia")) settings.autoGenerateMedia = doc["autoGenerateMedia"].as<bool>();
   if (doc.containsKey("dlnaEnabled")) {
     settings.dlnaEnabled = doc["dlnaEnabled"].as<bool>();
+#if NOMAD_FEAT_DLNA
     dlnaSetEnabled(settings.dlnaEnabled);
+#endif
   }
   if (doc.containsKey("dnsCatchAll")) {
     settings.dnsCatchAll = doc["dnsCatchAll"].as<bool>();
@@ -8571,6 +8883,7 @@ server.on("/api/wifi-scan", HTTP_GET, [](AsyncWebServerRequest *request){
     json += "\"mediaInFlight\":" + String((int)inFlightMediaResponses) + ",";
     json += "\"mediaSlots\":" + String((int)MEDIA_SLOTS) + ",";
     json += "\"dmaFloor\":" + String((unsigned)STREAM_DMA_FLOOR) + ",";
+    json += "\"tuning\":" + nomadTuningJson() + ",";   // the switches a measurement ran with
     json += "\"tasks\":{";
     json += "\"indexWorker\":" + String(indexWorkerTaskHandle != nullptr ? "true" : "false") + ",";
     json += "\"storageMonitor\":" + String(storageMonitorTaskHandle != nullptr ? "true" : "false");
@@ -8588,6 +8901,7 @@ server.on("/api/wifi-scan", HTTP_GET, [](AsyncWebServerRequest *request){
       request->send(200, "text/plain", "OK: entering ROM download (flash) mode...");
       g_enterFlashMode = true;
     });
+#if NOMAD_FEAT_USB_MSC_DEV   // Backseat: no card-reader mode, so no way into it
   server.on("/enterUsb", HTTP_POST, [](AsyncWebServerRequest *request){
     if (!checkAdminAuth(request)) { request->send(401, "application/json", "{\"error\":\"Unauthorized\"}"); return; }
     Serial.println(">>> /enterUsb handler hit");
@@ -8596,10 +8910,11 @@ server.on("/api/wifi-scan", HTTP_GET, [](AsyncWebServerRequest *request){
     set_boot_mode(USB_MODE);
     ESP.restart();             
   });
+#endif
 
 
 // ─── USB‑mode switch: jump to USB MSC on Boot‑button press ───
-#if NOMAD_BOOT_BUTTON_PIN >= 0
+#if NOMAD_BOOT_BUTTON_PIN >= 0 && NOMAD_FEAT_USB_MSC_DEV
 attachInterrupt(NOMAD_BOOT_BUTTON_PIN, [](){
   bootButtonPressed = true;
 }, FALLING);
@@ -8641,7 +8956,7 @@ attachInterrupt(NOMAD_BOOT_BUTTON_PIN, [](){
     j += ",\"usbMscDevice\":" + String(NOMAD_HAS_USB_MSC_DEV ? "true" : "false");
     j += ",\"usbHost\":" + String(NOMAD_HAS_USB_HOST ? "true" : "false");
     j += ",\"flashUi\":" + String(NOMAD_HAS_FLASH_UI ? "true" : "false");
-    j += ",\"thumbnailer\":" + String(NOMAD_HAS_THUMBNAILER ? "true" : "false");
+    j += ",\"thumbnailer\":" + String(NOMAD_HAS_THUMBNAILER && NOMAD_FEAT_THUMBS ? "true" : "false");
     j += ",\"nativeBt\":" + String(NOMAD_HAS_NATIVE_BT ? "true" : "false");
     j += ",\"ethernet\":" + String(nomadEthSupported() ? "true" : "false");
     j += ",\"cardPowerSwitch\":" + String(NOMAD_SD_PWR_PIN >= 0 ? "true" : "false");
@@ -8829,18 +9144,27 @@ attachInterrupt(NOMAD_BOOT_BUTTON_PIN, [](){
 #if NOMAD_BENCH
   nomadBenchRegister(server);
 #endif
+  // Backseat: whatever is compiled out answers 404 (pages, folders, API), see backseat_config.h
+  if (kFeatOffMask || !NOMAD_FEAT_PARTY || !NOMAD_FEAT_NET_UPDATE) server.addMiddleware(nomadFeatureOffMiddleware);
+#if NOMAD_FEAT_NET_UPDATE
   nomadUpdateRegister(server);
+#endif
   nomadHealthRegister(server);
   nomadActRegister(server);
   nomadStorageHealthRegister(server);
   nomadFirmwareRegister(server);
   nomadSupportRegister(server);
+  bsStabilityRegister(server);   // Backseat: /health, /logs, the supervisor
+#if NOMAD_FEAT_PARTY
   nomadPartyRegister(server);
+#endif
   nomadUsageRegister(server);
-#ifndef NOMAD_NO_ZIMSERVE
+#if !defined(NOMAD_NO_ZIMSERVE) && NOMAD_FEAT_ARCHIVE
   nomadZimRegister(server);
 #endif
+#if NOMAD_FEAT_CHAT
   nomadChatRegister(server);
+#endif
   server.begin();
   nomadFirmwareServerUp();
   lv_textarea_set_text(ui_MediaGen, "");
@@ -8860,6 +9184,7 @@ attachInterrupt(NOMAD_BOOT_BUTTON_PIN, [](){
   {
     BaseType_t t;
 
+#if NOMAD_USE_LVGL || NOMAD_HAS_RGB_LED   // headless with no LED: no pump task
     t = xTaskCreatePinnedToCore(+[](void *param){
       (void)param;
       for (;;) {
@@ -8889,9 +9214,10 @@ attachInterrupt(NOMAD_BOOT_BUTTON_PIN, [](){
     } else {
       webLog("[SYSTEM] Failed to start streaming task", "error");
     }
+#endif
 
     // UI / background task: lower frequency, handles status updates, temp, SDBAR, client count
-    t = xTaskCreatePinnedToCore(+[](void *param){
+    const TaskFunction_t uiTaskFn = +[](void *param){
       (void)param;
       uint32_t lastUpdateTimeLocal = 0;
       uint32_t lastTempReadingLocal = 0;
@@ -8922,7 +9248,15 @@ attachInterrupt(NOMAD_BOOT_BUTTON_PIN, [](){
         vTaskDelay(pdMS_TO_TICKS(200));
       }
       vTaskDelete(NULL);
-    }, "UiTask", 8 * 1024, NULL, 1, NULL, 1); // 6KB hit a stack canary crash at boot
+    };
+#if BACKSEAT_UITASK_PSRAM && !NOMAD_USE_LVGL
+    // Backseat, no screen: nothing left in this task drives SPI, DMA or flash (the lv_*
+    // calls are NomadHeadless.h's empty stand-ins), so its stack can live in PSRAM like the
+    // other background tasks'. It never exits, so nomadTaskExit() doesn't come into it.
+    t = nomadCreateTask(uiTaskFn, "UiTask", 8 * 1024, NULL, 1, NULL, 1);
+#else
+    t = xTaskCreatePinnedToCore(uiTaskFn, "UiTask", 8 * 1024, NULL, 1, NULL, 1); // 6KB hit a stack canary crash at boot
+#endif
     if (t == pdPASS) {
       webLog("[SYSTEM] UI/background task started", "success");
     } else {
@@ -9012,10 +9346,12 @@ attachInterrupt(NOMAD_BOOT_BUTTON_PIN, [](){
   Serial.println("[THUMBS] selftest build: starting a pass at boot");
   nomadThumbsStart(false);
 #endif
+  bsSerialSetupDone();   // Backseat: Serial stops waiting for the UART (BACKSEAT_SERIAL_NONBLOCK)
 }
 // main loop
 
 void loop() {
+    bsLoopBeat();          // Backseat: the supervisor watches for a stuck loop()
     nomadFirmwareTick();
     nomadSafeTick();
     nomadUsageTick();
@@ -9061,11 +9397,13 @@ void loop() {
     }
     // StreamingTask pumps LVGL and the rainbow at 100 Hz. loop() only steps in if that
     // task never started, two tasks in lv_timer_handler() at once is trouble.
+#if NOMAD_USE_LVGL || NOMAD_HAS_RGB_LED   // headless with no LED: nothing to pump
     if (!g_lvglPumpTaskUp) {
       LvglLock lock;
       Timer_Loop();
       if (currentLEDMode == 1) RGB_Lamp_Loop(2);
     }
+#endif
     // Ahead of the recovery gate below, which returns early. This is the only thing that
     // mounts or drops the USB half of the library, and with no card it's the only storage.
     nomadPollUsbVolume();
@@ -9088,9 +9426,13 @@ void loop() {
         checkStreamingTimeout();
     }
 
+#if NOMAD_FEAT_DLNA
     dlnaTick();  // periodic SSDP alive announcements, cheap no-op when off
+#endif
     nomadReapTasks();  // free background tasks that have finished (their stacks are in PSRAM)
+#if NOMAD_FEAT_CHAT
     nomadChatTick();   // new chat messages onto the card, once a second
+#endif
     nomadMenuTick();   // the menu's optional tiles, looked at again every 30 s
 
     delay(10);

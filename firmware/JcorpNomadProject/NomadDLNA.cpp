@@ -5,6 +5,7 @@
 #include <AsyncUDP.h>
 #include <ArduinoJson.h>
 #include "NomadSD.h"
+#include "nomad_board.h"   // backseat_config.h switches
 
 // the sketch aliases SD_MMC to the SdFat shim, do the same here
 #define SD_MMC NomadSD
@@ -276,8 +277,12 @@ struct BucketDef { const char *id; const char *title; bool video; bool audio; bo
 static const BucketDef BUCKETS[] = {
   { "/Movies",  "Movies",  true,  false, false },
   { "/Shows",   "Shows",   true,  false, false },
+#if NOMAD_FEAT_MUSIC     // Backseat: a folder compiled out (backseat_config.h) isn't offered
   { "/Music",   "Music",   false, true,  false },
+#endif
+#if NOMAD_FEAT_GALLERY
   { "/Gallery", "Gallery", false, false, true  },
+#endif
 };
 static const int NBUCKETS = sizeof(BUCKETS) / sizeof(BUCKETS[0]);
 

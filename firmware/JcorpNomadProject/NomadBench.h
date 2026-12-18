@@ -6,8 +6,17 @@
 //                                      /media: the network path with the card taken out.
 //                                      us=D busy-waits D microseconds per fill, to model a
 //                                      card read of that cost.
-//   GET  /bench/stats[?reset=1]        what the media fill path has been asked to do
-//   POST /bench/stream?aligned=0|1[&chunk=N]   switch the read-ahead (NomadReadAhead.h)
+//                                      Blasts in flight share the send budget the same way
+//                                      films do (pool / count, capped), so N parallel blasts
+//                                      model N films with the card taken out.
+//   GET  /bench/stats[?reset=1]        what the media fill path has been asked to do, the
+//                                      tuning in force, and low-water marks since the last
+//                                      reset (DMA free, internal free, most films at once)
+//   POST /bench/stream?aligned=0|1[&chunk=N][&sndbuf=N][&cap=N][&pool=N][&prefetch=0|1]
+//                                      switch the read-ahead (NomadReadAhead.h); sndbuf=N
+//                                      forces every media/blast socket to N (0 = off);
+//                                      cap=/pool= change NOMAD_MEDIA_SNDBUF and
+//                                      NOMAD_MEDIA_SNDBUF_POOL until reboot
 //   POST /bench/sd?file=P&mode=dma|psram|mis&chunk=N&mb=M[&off=O]   card read benchmark,
 //                                      on its own task, poll GET /bench/sd for the result
 //   GET  /bench/radio                  channel, width, protocols, power, clients, heap
@@ -15,7 +24,8 @@
 //                                      runtime (not saved: a reboot is the baseline again)
 //   POST /bench/air?ms=T               sniff our own channel for T ms, GET /bench/air reads it
 //
-// Every result is JSON.
+// Every result is JSON. firmware/BENCH.md has the test plan, firmware/bench_multi.sh the
+// N-stream client.
 
 #ifndef NOMAD_BENCH_H
 #define NOMAD_BENCH_H
@@ -32,10 +42,11 @@
 #include "lwip/tcp.h"
 
 // Per-connection send buffer.
-// The prebuilt core gives every TCP connection a 5,744-byte send budget (TCP_SND_BUF).
-// Raising pcb->snd_buf on a fresh connection, before anything is queued, gives that one
-// connection a bigger window without rebuilding the core. TCP_SND_QUEUELEN is still 16
-// segments, which caps the useful size near 23 KB. Experimental.
+// The S3's prebuilt core gives every TCP connection a 5,744-byte send budget (TCP_SND_BUF),
+// the P4's 65,534, cut back to 5,744 by a middleware (NomadReadAhead.h). Raising
+// pcb->snd_buf on a fresh connection, before anything is queued, gives that one connection
+// a bigger window without rebuilding the core. On the S3 TCP_SND_QUEUELEN (16 segments)
+// caps the useful size near 23 KB; on the P4 the ceiling is 65,535. Experimental.
 static volatile uint32_t g_benchSndBuf = 0;   // 0 = leave what the core gave
 
 // Returns true when the bench has set a size, so the build's own default stays out of it.
@@ -46,6 +57,32 @@ static bool benchApplySndBuf(AsyncWebServerRequest *request) {
 }
 
 static String g_benchRadioLog = "";   // what the last radio change returned
+
+// Low-water marks between /bench/stats?reset=1 calls, sampled every 50 ms by benchSampler.
+static volatile uint32_t g_benchDmaMin = 0xFFFFFFFFu, g_benchIntMin = 0xFFFFFFFFu;
+static volatile int g_benchFilmsMax = 0, g_benchBlastsMax = 0;
+// Both only written on the network task (handlers, fillers and onDisconnect all run there).
+static volatile int g_benchBlasts = 0;                // /bench/blast responses in flight
+static volatile uint64_t g_benchBlastBytes = 0;       // bytes handed to /bench/blast responses
+
+static void benchMarksReset() {
+  g_benchDmaMin = 0xFFFFFFFFu; g_benchIntMin = 0xFFFFFFFFu;
+  g_benchFilmsMax = 0; g_benchBlastsMax = 0;
+  g_benchBlastBytes = 0;
+}
+
+static void benchSamplerTask(void *) {
+  for (;;) {
+    const uint32_t d = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_DMA);
+    const uint32_t i = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    if (d < g_benchDmaMin) g_benchDmaMin = d;
+    if (i < g_benchIntMin) g_benchIntMin = i;
+    const int f = inFlightMediaResponses, b = g_benchBlasts;
+    if (f > g_benchFilmsMax) g_benchFilmsMax = f;
+    if (b > g_benchBlastsMax) g_benchBlastsMax = b;
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+}
 
 static String benchHeapJson() {
   String j = "{";
@@ -77,12 +114,21 @@ static void benchBlast(AsyncWebServerRequest *request) {
       size_t n = maxLen > 16384 ? 16384 : maxLen;   // the media filler's own cap
       memset(buffer, 'N', n);
       if (us) ets_delay_us(us);
+      g_benchBlastBytes += n;
       return n;
     });
   if (!r) { request->send(503, "text/plain", "low memory"); return; }
   r->addHeader("Cache-Control", "no-store");
   r->addHeader("Connection", "close");   // as /media does
-  if (!benchApplySndBuf(request)) nomadRaiseSndBuf(request, NOMAD_MEDIA_SNDBUF);
+  const int blasts = ++g_benchBlasts;
+  request->onDisconnect([]() { if (g_benchBlasts > 0) g_benchBlasts--; });
+  if (!benchApplySndBuf(request)) {
+    // the same split as /media, counting blasts and films together
+    const int n = blasts + (inFlightMediaResponses > 0 ? inFlightMediaResponses : 0);
+    uint32_t share = g_nomadSndPool / (uint32_t)(n > 0 ? n : 1);
+    if (share > g_nomadSndCap) share = g_nomadSndCap;
+    nomadRaiseSndBuf(request, share > 5744 ? share : 0);
+  }
   request->send(r);
 }
 
@@ -107,6 +153,14 @@ static String benchStatsJson() {
   j += "},\"aligned\":" + String(g_nomadAlignedReads ? "true" : "false");
   j += ",\"raChunk\":" + String((unsigned)g_nomadRaBytes);
   j += ",\"sndBuf\":" + String((unsigned)g_benchSndBuf);
+  j += ",\"mediaInFlight\":" + String((int)inFlightMediaResponses);
+  j += ",\"blastsInFlight\":" + String((int)g_benchBlasts);
+  j += ",\"blastBytes\":" + String((unsigned long long)g_benchBlastBytes);
+  j += ",\"marks\":{\"dmaMin\":" + String((unsigned)g_benchDmaMin) +
+       ",\"internalMin\":" + String((unsigned)g_benchIntMin) +
+       ",\"filmsMax\":" + String((int)g_benchFilmsMax) +
+       ",\"blastsMax\":" + String((int)g_benchBlastsMax) + "}";
+  j += ",\"tuning\":" + nomadTuningJson();
   j += ",\"heap\":" + benchHeapJson();
   j += ",\"uptimeMs\":" + String((unsigned long)millis());
   j += "}";
@@ -414,36 +468,61 @@ static portMUX_TYPE g_airMux = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool g_benchAirRunning = false;
 static String g_benchAirResult = "{\"state\":\"idle\"}";
 
+// Rate in Mb/s of a legacy (11b/11g) frame from its rate code, and the preamble in us.
+static float benchLegacyRate(uint32_t code, uint32_t &pre) {
+  switch (code) {
+    case 0x00: pre = 192; return 1;
+    case 0x01: pre = 192; return 2;
+    case 0x02: pre = 192; return 5.5f;
+    case 0x03: pre = 192; return 11;
+    case 0x05: pre = 96;  return 2;
+    case 0x06: pre = 96;  return 5.5f;
+    case 0x07: pre = 96;  return 11;
+    case 0x08: pre = 20;  return 48;
+    case 0x09: pre = 20;  return 24;
+    case 0x0A: pre = 20;  return 12;
+    case 0x0B: pre = 20;  return 6;
+    case 0x0C: pre = 20;  return 54;
+    case 0x0D: pre = 20;  return 36;
+    case 0x0E: pre = 20;  return 18;
+    default:   pre = 20;  return 9;
+  }
+}
+
 // Rough on-air time of one received frame: preamble plus payload at the PHY rate. It
 // ignores contention, SIFS and the ACK, so it's a lower bound.
 static uint32_t benchAirUs(const wifi_pkt_rx_ctrl_t &rx) {
   const uint32_t bits = (uint32_t)rx.sig_len * 8;
-  if (rx.sig_mode == 0) {
-    float mbps; uint32_t pre;
-    switch (rx.rate) {
-      case 0x00: mbps = 1;    pre = 192; break;
-      case 0x01: mbps = 2;    pre = 192; break;
-      case 0x02: mbps = 5.5f; pre = 192; break;
-      case 0x03: mbps = 11;   pre = 192; break;
-      case 0x05: mbps = 2;    pre = 96;  break;
-      case 0x06: mbps = 5.5f; pre = 96;  break;
-      case 0x07: mbps = 11;   pre = 96;  break;
-      case 0x08: mbps = 48;   pre = 20;  break;
-      case 0x09: mbps = 24;   pre = 20;  break;
-      case 0x0A: mbps = 12;   pre = 20;  break;
-      case 0x0B: mbps = 6;    pre = 20;  break;
-      case 0x0C: mbps = 54;   pre = 20;  break;
-      case 0x0D: mbps = 36;   pre = 20;  break;
-      case 0x0E: mbps = 18;   pre = 20;  break;
-      default:   mbps = 9;    pre = 20;  break;
-    }
+  static const float ht20[8] = {6.5f, 13, 19.5f, 26, 39, 52, 58.5f, 65};
+#if CONFIG_SLAVE_SOC_WIFI_HE_SUPPORT || SOC_WIFI_HE_SUPPORT
+  // The P4 gets the C6's Wi-Fi 6 rx_ctrl through esp_wifi_remote: no sig_mode/mcs/cwb/sgi
+  // fields, a cur_bb_format instead, and HT-SIG/HE-SIG-A in he_siga1. Bit positions are
+  // the 802.11 ones (HT-SIG1: MCS 0-6, CBW 7; HE-SU SIG-A1: MCS 3-6); untested on air.
+  if (rx.cur_bb_format == RX_BB_FORMAT_11B || rx.cur_bb_format == RX_BB_FORMAT_11G) {
+    uint32_t pre;
+    const float mbps = benchLegacyRate(rx.rate, pre);
     return pre + (uint32_t)(bits / mbps);
   }
-  static const float ht20[8] = {6.5f, 13, 19.5f, 26, 39, 52, 58.5f, 65};
+  if (rx.cur_bb_format == RX_BB_FORMAT_HT) {
+    const uint32_t sig = rx.he_siga1;
+    float mbps = ht20[sig & 7] * (float)(((sig & 0x7F) >> 3) + 1);
+    if (sig & 0x80) mbps *= 2.077f;
+    return 36 + (uint32_t)(bits / mbps);
+  }
+  static const float he20[12] = {8.6f, 17.2f, 25.8f, 34.4f, 51.6f, 68.8f, 77.4f, 86, 103.2f, 114.7f, 129, 143.4f};
+  const uint32_t mcs = (rx.he_siga1 >> 3) & 0xF;
+  return 40 + (uint32_t)(bits / he20[mcs < 12 ? mcs : 11]);
+#else
+  if (rx.sig_mode == 0) {
+    uint32_t pre;
+    const float mbps = benchLegacyRate(rx.rate, pre);
+    return pre + (uint32_t)(bits / mbps);
+  }
   float mbps = ht20[rx.mcs & 7] * (float)((rx.mcs >> 3) + 1);
   if (rx.cwb) mbps *= 2.077f;
   if (rx.sgi) mbps *= 1.111f;
   return 36 + (uint32_t)(bits / mbps);
+#endif
 }
 
 static void benchAirCb(void *buf, wifi_promiscuous_pkt_type_t type) {
@@ -533,10 +612,11 @@ static void benchAirStart(AsyncWebServerRequest *request) {
 static void nomadBenchRegister(AsyncWebServer &server) {
   // Don't allocate the read-ahead buffer at boot. Holding 16 KB of DMA heap pushes the
   // board under the streaming floor and covers and seeks get refused during playback.
-  // /bench/stream?aligned=1 allocates it on demand.
+  // /bench/stream?aligned=1, or the first film with NOMAD_ALIGNED_READS on, allocates it.
+  xTaskCreatePinnedToCore(benchSamplerTask, "benchMarks", 2048, nullptr, 1, nullptr, 1);
   server.on("/bench/blast", HTTP_GET, benchBlast);
   server.on("/bench/stats", HTTP_GET, [](AsyncWebServerRequest *r) {
-    if (r->hasParam("reset")) nomadFillStatsReset();
+    if (r->hasParam("reset")) { nomadFillStatsReset(); benchMarksReset(); }
     r->send(200, "application/json", benchStatsJson());
   });
   server.on("/bench/stream", HTTP_POST, [](AsyncWebServerRequest *r) {
@@ -546,13 +626,25 @@ static void nomadBenchRegister(AsyncWebServer &server) {
       return String();
     };
     const String a = pv("aligned"), c = pv("chunk"), sb = pv("sndbuf");
+    const String cap = pv("cap"), pool = pv("pool");
     if (sb.length()) {
       long v = sb.toInt();
       g_benchSndBuf = (v <= 0) ? 0 : (uint32_t)(v < 5744 ? 5744 : v > 65535 ? 65535 : v);
     }
+    if (cap.length()) {          // per-film cap, 0 = the core's 5,744 for every film
+      long v = cap.toInt();
+      g_nomadSndCap = (v <= 0) ? 0 : (uint32_t)(v > 65534 ? 65534 : v);
+    }
+    if (pool.length()) {         // shared budget across films, at least one core buffer
+      long v = pool.toInt();
+      g_nomadSndPool = (uint32_t)(v < 5744 ? 5744 : v > (512L * 1024) ? (512L * 1024) : v);
+    }
     if (c.length()) {
       size_t n = (size_t)c.toInt() & ~(size_t)511;
       if (n >= 512 && n <= NOMAD_RA_MAX) g_nomadRaBytes = n;
+    }
+    if (r->hasParam("prefetch")) {   // background read-ahead on or off, for an A/B on one build
+      g_nomadPrefetch = NOMAD_PREFETCH && r->getParam("prefetch")->value() == "1";
     }
     if (a == "1") {
       if (!nomadReadAheadEnsureBuffer()) { r->send(503, "application/json", "{\"error\":\"no DMA buffer\"}"); return; }

@@ -11,8 +11,9 @@
 // So read whole sectors into one internal, DMA-capable buffer and keep them per response
 // in PSRAM. Later fills are a memcpy, and the card only sees aligned multi-sector reads.
 //
-// Off unless turned on (g_nomadAlignedReads), so it can be compared against the normal
-// path on the same build. One response owns one cache. Nothing here is shared between
+// On or off at build time (NOMAD_ALIGNED_READS, backseat_config.h: on for Backseat, off
+// as upstream), and switchable at runtime (g_nomadAlignedReads, /bench/stream?aligned=)
+// so it can be compared against the normal path on the same build. One response owns one cache. Nothing here is shared between
 // responses except the DMA buffer, which is only touched with sdMutex held.
 
 #ifndef NOMAD_READ_AHEAD_H
@@ -24,18 +25,31 @@
 #include <esp_timer.h>
 #include <memory>
 #include "NomadSD.h"
+#include "backseat_config.h"   // NOMAD_ALIGNED_READS, NOMAD_RA_BYTES
 
 // 16 KB reads are fast into internal DMA memory on the S3. 32 KB isn't available as one
-// internal DMA block on a running Mk4 (largest free block ~31-36 KB).
-static const size_t NOMAD_RA_MAX = 16384;          // the DMA buffer, allocated once
-static volatile bool g_nomadAlignedReads = false;
-static volatile size_t g_nomadRaBytes = 16384;     // per refill, <= NOMAD_RA_MAX, multiple of 512
+// internal DMA block on a running Mk4 (largest free block ~31-36 KB). The size is a switch
+// (NOMAD_RA_BYTES), see backseat_config.h for the Backseat value and why.
+#ifndef NOMAD_RA_BYTES
+#define NOMAD_RA_BYTES 16384
+#endif
+#ifndef NOMAD_ALIGNED_READS
+#define NOMAD_ALIGNED_READS 0
+#endif
+static_assert(NOMAD_RA_BYTES >= 512 && NOMAD_RA_BYTES % 512 == 0,
+              "NOMAD_RA_BYTES must be a whole number of 512-byte sectors");
+static const size_t NOMAD_RA_MAX = NOMAD_RA_BYTES; // the DMA buffer, allocated once
+static volatile bool g_nomadAlignedReads = NOMAD_ALIGNED_READS;
+static volatile size_t g_nomadRaBytes = NOMAD_RA_BYTES;   // per refill, <= NOMAD_RA_MAX, multiple of 512
+static volatile bool g_nomadRaTried = false;       // the media filler's one try; plain path if it failed
 static uint8_t *g_nomadRaDma = nullptr;
 
-// Allocate the shared DMA buffer. Called when the mode is turned on, so a build that never
-// uses it never pays for it. Internal RAM, 64-byte aligned (a superset of what sdmmc wants).
+// Allocate the shared DMA buffer. Called when the mode is turned on, or by the first film
+// that needs it, so a build that never uses it never pays for it. Internal RAM, 64-byte
+// aligned (a superset of what sdmmc wants).
 static bool nomadReadAheadEnsureBuffer() {
   if (g_nomadRaDma) return true;
+  g_nomadRaTried = true;
   g_nomadRaDma = (uint8_t *)heap_caps_aligned_alloc(64, NOMAD_RA_MAX,
                                                     MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
   return g_nomadRaDma != nullptr;
@@ -73,6 +87,9 @@ static inline void nomadFillNote(size_t maxLen, const uint8_t *buffer, uint64_t 
 // a larger window without rebuilding the core. TCP_SND_QUEUELEN (16 segments, compiled in)
 // still caps it near 23 KB, and above ~11 KB fills grow past 4 KB and land in PSRAM, which
 // the card reads badly. 0 = leave it alone.
+// (That queue limit is the S3 core's. The P4 core derives TCP_SND_QUEUELEN from its 64 KB
+// TCP_SND_BUF, 183 segments, so there the only ceiling is snd_buf's 16-bit type: values
+// above 65,535 are clamped rather than left to wrap.)
 #include "lwip/tcpip.h"
 #include "lwip/tcp.h"
 #include <ESPAsyncWebServer.h>
@@ -80,6 +97,7 @@ static inline void nomadRaiseSndBuf(AsyncWebServerRequest *request, uint32_t byt
   if (!bytes || !request || !request->client()) return;
   tcp_pcb *pcb = request->client()->pcb();
   if (!pcb) return;
+  if (bytes > 0xFFFFu && sizeof(tcpwnd_size_t) == 2) bytes = 0xFFFFu;
   LOCK_TCPIP_CORE();
   if (pcb->snd_queuelen == 0 && pcb->snd_buf < bytes) pcb->snd_buf = (tcpwnd_size_t)bytes;
   UNLOCK_TCPIP_CORE();
