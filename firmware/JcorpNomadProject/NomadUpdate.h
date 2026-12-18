@@ -405,7 +405,7 @@ static void nomadUpdateRegister(AsyncWebServer &server) {
     // flash first and without the card lock, so films aren't held up behind flash erases
     for (size_t i = 0; i < g_updStaged.size(); i++) {
       if (!where[i]) continue;
-      if (nomadSwapIn(*where[i], g_updStaged[i])) { ok++; inFlash++; }
+      if (nomadSwapIn(*where[i], g_updStaged[i])) { ok++; inFlash++; nomadUiDropGz(g_updStaged[i]); }
       else failed += (failed.length() ? "\",\"" : "") + escapeJsonString(g_updStaged[i]);
     }
     if (sdMutex) xSemaphoreTake(sdMutex, portMAX_DELAY);

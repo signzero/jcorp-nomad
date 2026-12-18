@@ -67,7 +67,13 @@ static char *s_index = nullptr;
 static char *s_lowerIndex = nullptr;
 static portMUX_TYPE s_indexMux = portMUX_INITIALIZER_UNLOCKED;
 
-static void indexDir(const char *dir, String &out, int depth) {
+static uint32_t s_stamp = 0;
+
+static void stampMix(uint32_t &h, const uint8_t *p, size_t n) {   // FNV-1a
+  while (n--) { h ^= *p++; h *= 16777619u; }
+}
+
+static void indexDir(const char *dir, String &out, int depth, uint32_t &stamp) {
   if (depth > 6) return;
   File d = LittleFS.open(dir);
   if (!d || !d.isDirectory()) { if (d) d.close(); return; }
@@ -75,8 +81,11 @@ static void indexDir(const char *dir, String &out, int depth) {
   while ((e = d.openNextFile())) {
     String p = String(e.path());
     const bool isDir = e.isDirectory();
+    const uint32_t meta[2] = { isDir ? 0 : (uint32_t)e.size(), isDir ? 0 : (uint32_t)e.getLastWrite() };
     e.close();
-    if (isDir) { indexDir(p.c_str(), out, depth + 1); continue; }
+    if (isDir) { indexDir(p.c_str(), out, depth + 1, stamp); continue; }
+    stampMix(stamp, (const uint8_t *)p.c_str(), p.length() + 1);
+    stampMix(stamp, (const uint8_t *)meta, sizeof(meta));
     out += p;
     out += '\n';
   }
@@ -92,7 +101,9 @@ static char *indexCopy(const String &all) {
 
 static void rebuildLowerIndex() {
   String all = "\n";
-  if (s_mounted) indexDir("/", all, 0);
+  uint32_t stamp = 2166136261u;
+  if (s_mounted) indexDir("/", all, 0, stamp);
+  s_stamp = stamp;
   char *exact = indexCopy(all);
   all.toLowerCase();
   char *lower = indexCopy(all);
@@ -207,6 +218,16 @@ uint32_t nomadUiFileCount() {
   return s_mounted ? countDir("/") : 0;
 }
 
+uint32_t nomadUiStamp() {
+  return s_stamp;
+}
+
+void nomadUiDropGz(const String &path) {
+  if (!s_mounted || path.endsWith(".gz")) return;
+  const String gz = path + ".gz";
+  if (indexHas(s_index, "\n" + gz + "\n") || LittleFS.exists(gz)) LittleFS.remove(gz);
+}
+
 fs::FS *nomadUiFlash() {
   return (s_mounted && s_authoritative) ? &LittleFS : nullptr;
 }
@@ -284,6 +305,7 @@ static bool copyOne(const String &path, uint32_t &bytesOut) {
   free(buf);
   dst.close();
   src.close();
+  nomadUiDropGz(path);   // the image's gzip copy of the file this one replaced
   if (!ok) LittleFS.remove(path);
   bytesOut = total;
   return ok;
@@ -374,7 +396,13 @@ static void uiSyncTask(void *) {
     if (failed) LittleFS.remove("/index.html");
     refreshAuthoritative();
   } else {
+#if NOMAD_UI_GZIP
+    // No longer the image as built: the id gets its "+uN" (and the index is rebuilt), which
+    // is what stops hash-tagged URLs being called immutable over files that were replaced.
+    nomadUiNoteUpdated();
+#else
     refreshAuthoritative();
+#endif
     webLogf("success", "[UIFLASH] %u files, %.1f MB now served from flash; the card's copies are ignored",
             (unsigned)files, (double)bytes / (1024.0 * 1024.0));
   }
@@ -449,6 +477,8 @@ bool nomadUiIsInterfacePath(const String &) { return false; }
 bool nomadUiBelongsInFlash(const String &, uint64_t) { return false; }
 bool nomadUiShadows(const String &) { return false; }
 fs::FS *nomadUiFlash() { return nullptr; }
+uint32_t nomadUiStamp() { return 0; }
+void nomadUiDropGz(const String &) {}
 uint64_t nomadUiFreeBytes() { return 0; }
 void nomadUiNoteUpdated() {}
 

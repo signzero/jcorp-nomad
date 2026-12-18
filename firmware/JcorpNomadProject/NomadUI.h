@@ -16,7 +16,9 @@
 // either partition, so the maps stack (/assets/maps/) and any single file over
 // NOMAD_UI_FLASH_MAX_FILE stay on the card. Those are the map engine and fonts, the PDF,
 // comic, e-book and chess engines, and each only opens something that's on the card anyway.
-// firmware/build-p4.sh applies the same rule to the image.
+// firmware/build-p4.sh applies the same rule to the image. The limit is on a file's own
+// size, not its gzip size: with NOMAD_UI_GZIP the image carries "<name>.gz" beside the plain
+// file, and the sync and the updater only ever know the plain size.
 //
 // On a board without a UI partition every call returns "not present" and the card serves
 // the interface.
@@ -84,6 +86,17 @@ uint64_t nomadUiFreeBytes();
 // After the interface updater replaced files in flash: /.uiversion becomes
 // "<image id>+u<n>" (n counts updates since the image went on) and the cached id is
 // dropped. Every flash file's ETag carries the id, so browsers fetch the changed set again.
+// With NOMAD_UI_GZIP a sync off the card counts as an update too.
 void nomadUiNoteUpdated();
+
+// A stamp of what flash holds now (every path, size and write time), recomputed whenever the
+// set changes: at boot, after a sync, an update or a clear. With NOMAD_UI_GZIP it is part of
+// every flash file's ETag beside the build id, so a 304 needs no file opened.
+uint32_t nomadUiStamp();
+
+// A flash file was replaced: its pre-compressed "<path>.gz" sibling (made by build-p4.sh for
+// NOMAD_UI_GZIP) no longer matches it and must go, or the old contents would keep being
+// served to every browser. The sync does this itself; the interface updater calls it.
+void nomadUiDropGz(const String &path);
 
 #endif  // NOMAD_UI_H

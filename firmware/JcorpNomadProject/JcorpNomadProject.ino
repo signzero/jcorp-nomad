@@ -5975,6 +5975,41 @@ String getMimeType(const String &path) {
 // the test is equality. A card file's body is read by NomadPageBody.h.
 // gzSibling: send filePath + ".gz" as filePath, with Content-Encoding: gzip.
 #include "NomadPageBody.h"
+#if NOMAD_UI_GZIP
+// Does this request take a gzip body? "gzip;q=0" is a refusal; no header, or one without
+// gzip, gets the plain file ("*" isn't read as a yes: plain is always acceptable).
+static bool nomadAcceptsGzip(AsyncWebServerRequest *request) {
+    if (!request->hasHeader("Accept-Encoding")) return false;
+    String ae = request->header("Accept-Encoding");
+    ae.toLowerCase();
+    const int at = ae.indexOf("gzip");
+    if (at < 0) return false;
+    const int comma = ae.indexOf(',', at);
+    String item = ae.substring(at, comma < 0 ? ae.length() : comma);
+    item.replace(" ", "");
+    const int q = item.indexOf(";q=");
+    return q < 0 || item.substring(q + 3).toFloat() > 0.0f;
+}
+// A flash file's ETag: the image's build id and the stamp of what flash holds (NomadUI.h),
+// so it's known without opening the file. The gzip copy is another representation and
+// gets its own. Before a first image ("" id) the stamp alone still follows every change.
+static String nomadUiEtag(bool gz) {
+    char stamp[12];
+    snprintf(stamp, sizeof(stamp), "-%08x", (unsigned)nomadUiStamp());
+    return "\"ui" + String(nomadUiVersion()) + stamp + (gz ? "g\"" : "\"");
+}
+// "?v=...-h1a2b3c4d" (or "?v=h1a2b3c4d"): build-p4.sh put the file's own hash in the URL,
+// so this URL can never mean other bytes. Not once the updater has replaced files under
+// pages that still carry the old hashes (the id then ends "+uN").
+static bool nomadUiHashTagged(AsyncWebServerRequest *request) {
+    if (!request->hasParam("v") || !nomadUiVersion()[0] || strstr(nomadUiVersion(), "+u")) return false;
+    const String &v = request->getParam("v")->value();
+    const int n = v.length();
+    if (n < 9 || v[n - 9] != 'h' || (n > 9 && v[n - 10] != '-')) return false;
+    for (int i = n - 8; i < n; i++) if (!isxdigit((unsigned char)v[i])) return false;
+    return true;
+}
+#endif
 static void sendSdFile(AsyncWebServerRequest *request, const String &filePath, const String &mime,
                        const char *cacheControl, bool cors = false, bool gzSibling = false) {
     if (mime == "text/html") {
@@ -5992,6 +6027,25 @@ static void sendSdFile(AsyncWebServerRequest *request, const String &filePath, c
         request->send(404, "text/plain", "File not found");
         return;
     }
+#if NOMAD_UI_GZIP
+    // Interface delivery (backseat_config.h, Section 7). What a flash file is sent as, its
+    // ETag and its caching are all known from RAM, so "nothing changed" is answered here:
+    // no file opened, and so before the memory floor below.
+    const bool hasGz = fromFlash && nomadUiHas(filePath + ".gz");
+    bool gzFlash = hasGz && nomadAcceptsGzip(request);
+    if (fromFlash && mime != "text/html" && nomadUiHashTagged(request))
+        cacheControl = "public, max-age=31536000, immutable";
+    if (fromFlash && request->hasHeader("If-None-Match") &&
+        request->getHeader("If-None-Match")->value() == nomadUiEtag(gzFlash)) {
+        AsyncWebServerResponse *r = request->beginResponse(304);
+        r->addHeader("ETag", nomadUiEtag(gzFlash));
+        r->addHeader("Cache-Control", cacheControl);
+        if (hasGz) r->addHeader("Vary", "Accept-Encoding");
+        if (cors) r->addHeader("Access-Control-Allow-Origin", "*");
+        request->send(r);
+        return;
+    }
+#endif
 #if CONFIG_IDF_TARGET_ESP32P4
     // Opening any file takes a newlib lock out of internal RAM, and that allocation aborts
     // instead of failing, so stuck readers on flash pages can reset the board. This is the
@@ -6008,6 +6062,14 @@ static void sendSdFile(AsyncWebServerRequest *request, const String &filePath, c
     time_t mtime = 0;
     bool ok;
     if (fromFlash) {
+#if NOMAD_UI_GZIP
+        // the gzip copy if this browser takes it; should it not open, the plain file
+        if (gzFlash) {
+            f = nomadUiFS(filePath).open(filePath + ".gz", FILE_READ);
+            if (!f || f.isDirectory()) { if (f) f.close(); gzFlash = false; }
+        }
+        if (!gzFlash)
+#endif
         f = nomadUiFS(filePath).open(filePath, FILE_READ);
         ok = f && !f.isDirectory();
         size = ok ? f.size() : 0;
@@ -6029,8 +6091,12 @@ static void sendSdFile(AsyncWebServerRequest *request, const String &filePath, c
     // A page in flash carries the image's id as well. The image's files can all have the
     // same build-time stamps, and an interface update rewrites the id (NomadUI.h), so a
     // same-size edit still reads as changed.
+#if NOMAD_UI_GZIP
+    const String etag = fromFlash ? nomadUiEtag(gzFlash) : nomadEtag(mtime, size);
+#else
     const String etag = fromFlash ? "\"ui" + String(nomadUiVersion()) + "-" + nomadEtag(mtime, size).substring(1)
                                   : nomadEtag(mtime, size);
+#endif
 
     if (request->hasHeader("If-None-Match") && request->getHeader("If-None-Match")->value() == etag) {
         if (f) f.close();
@@ -6047,6 +6113,9 @@ static void sendSdFile(AsyncWebServerRequest *request, const String &filePath, c
         return;
     }
 
+    // From flash: f may be the "<name>.gz" copy. Given a File whose own name ends in .gz
+    // under a path that doesn't, the library adds Content-Encoding: gzip itself and keeps
+    // the Content-Type passed here (AsyncFileResponse, WebResponses.cpp).
     AsyncWebServerResponse *response = fromFlash ? request->beginResponse(f, filePath, mime.c_str())
                                                  : nomadPageResponse(request, cardPath, mime, size);
     // Same OOM guard as the streaming path
@@ -6063,6 +6132,9 @@ static void sendSdFile(AsyncWebServerRequest *request, const String &filePath, c
     // no Accept-Ranges here, the library already sends "none" and this reply is always
     // the whole file
     if (gzSibling) response->addHeader("Content-Encoding", "gzip");
+#if NOMAD_UI_GZIP
+    if (hasGz) response->addHeader("Vary", "Accept-Encoding");
+#endif
     usageNoteSent(size);
     if (cors) response->addHeader("Access-Control-Allow-Origin", "*");
     request->send(response);
@@ -6076,6 +6148,20 @@ static bool nomadOnlyGzSibling(const String &path) {
   const bool gz = !SD_MMC.exists(path) && SD_MMC.exists(path + ".gz");
   if (sdMutex) xSemaphoreGive(sdMutex);
   return gz;
+}
+
+// The landing page a captive-portal probe or an unknown URL gets (index.html, or
+// appleindex.html). no-cache: a cached copy of the portal page is how phones keep showing a
+// stale landing screen. With NOMAD_UI_GZIP it goes the way every page does (gzip when the
+// request takes it, an ETag, a 304); otherwise as upstream sends it.
+static void sendUiLanding(AsyncWebServerRequest *request, const char *page) {
+#if NOMAD_UI_GZIP
+    sendSdFile(request, page, "text/html", "no-cache");
+#else
+    AsyncWebServerResponse *r = request->beginResponse(nomadUiFS(page), page, "text/html");
+    r->addHeader("Cache-Control", "no-cache");
+    request->send(r);
+#endif
 }
 
 void serveProtectedFile(AsyncWebServerRequest *request, const String& filePath) {
@@ -7101,16 +7187,12 @@ nomadFsSelfTest();   // test builds only, see the function
     // of the portal page is how phones keep showing a stale landing screen
     server.on("/hotspot-detect.html", HTTP_GET, [](AsyncWebServerRequest *request) {
         Serial.println("Apple captive portal request detected, serving appleindex.html");
-        AsyncWebServerResponse *r = request->beginResponse(nomadUiFS("/appleindex.html"), "/appleindex.html", "text/html");
-        r->addHeader("Cache-Control", "no-cache");
-        request->send(r);
+        sendUiLanding(request, "/appleindex.html");
     });
 
     server.on("/generate_204", HTTP_GET, [](AsyncWebServerRequest *request) {
         Serial.println("Android/NORMAL captive portal request detected, serving index.html");
-        AsyncWebServerResponse *r = request->beginResponse(nomadUiFS("/index.html"), "/index.html", "text/html");
-        r->addHeader("Cache-Control", "no-cache");
-        request->send(r);
+        sendUiLanding(request, "/index.html");
     });
     // the rest of the OS/browser connectivity probe paths. serving the portal page
     // instead of the expected token is what flips each one into "sign in to network".
@@ -7130,9 +7212,7 @@ nomadFsSelfTest();   // test builds only, see the function
       for (const auto &p : kProbePaths) {
         const char *page = p.apple ? "/appleindex.html" : "/index.html";
         server.on(p.path, HTTP_GET, [page](AsyncWebServerRequest *request) {
-          AsyncWebServerResponse *r = request->beginResponse(nomadUiFS(page), page, "text/html");
-          r->addHeader("Cache-Control", "no-cache");
-          request->send(r);
+          sendUiLanding(request, page);
         });
       }
     }
@@ -7253,17 +7333,13 @@ nomadFsSelfTest();   // test builds only, see the function
     // home network a mistyped URL should get the normal landing page)
     if (!g_staMode && userAgent.length()) {
         if (userAgent.indexOf("iPhone") >= 0 || userAgent.indexOf("iPad") >= 0 || userAgent.indexOf("Macintosh") >= 0) {
-            AsyncWebServerResponse *r = request->beginResponse(nomadUiFS("/appleindex.html"), "/appleindex.html", "text/html");
-            r->addHeader("Cache-Control", "no-cache");
-            request->send(r);
+            sendUiLanding(request, "/appleindex.html");
             return;
         }
     }
 
     {
-      AsyncWebServerResponse *r = request->beginResponse(nomadUiFS("/index.html"), "/index.html", "text/html");
-      r->addHeader("Cache-Control", "no-cache");
-      request->send(r);
+      sendUiLanding(request, "/index.html");
     }
 });
     // /Gallery and /Files are served from onNotFound, don't use serveStatic for them:

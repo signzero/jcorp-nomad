@@ -41,6 +41,12 @@ cd firmware
   in `~/Documents/Arduino` (`ARDUINO_DIRECTORIES_USER`).
 - `--prev3` targets older, pre-v3 P4 silicon (drops `ChipVariant=postv3`).
 - `NOMAD_EXTRA_DEFS="-DBACKSEAT=0"` adds defines; `NOMAD_BUILD_DIR` moves the build folder.
+- The interface image is pre-compressed to match the firmware's `NOMAD_UI_GZIP`
+  (`backseat_config.h`, Section 7): each text file also goes in as `<name>.gz`, and the
+  pages name their scripts and styles by content hash so phones keep them without asking
+  again. `-DBACKSEAT=0` or `-DNOMAD_UI_GZIP=0` in `NOMAD_EXTRA_DEFS` gives upstream's plain
+  image; `--no-ui-gzip` / `--ui-gzip` (or `NOMAD_UI_GZIP=0/1`) say it outright and pass the
+  same value to the compile.
 
 CI (`.github/workflows/build-p4.yml`) runs the same script on branches `backseat*`.
 
