@@ -83,6 +83,13 @@ void handleRangeRequest(AsyncWebServerRequest *request);
 static_assert(NOMAD_MEDIA_SNDBUF <= 65534, "NOMAD_MEDIA_SNDBUF: lwIP's send buffer is 16 bits here");
 static volatile uint32_t g_nomadSndCap = NOMAD_MEDIA_SNDBUF;
 static volatile uint32_t g_nomadSndPool = NOMAD_MEDIA_SNDBUF_POOL;
+// Send-buffer bytes granted to open films, out of g_nomadSndPool. Only the network task
+// touches it: granted in the range handler, returned in that reply's onDisconnect.
+static uint32_t g_nomadSndGranted = 0;
+// (a macro, not a function: a function this early in the sketch moves Arduino's generated
+// prototypes above the types they need)
+#define nomadSndGrantReturn(n) do { const uint32_t n_ = (n); \
+  g_nomadSndGranted = g_nomadSndGranted > n_ ? g_nomadSndGranted - n_ : 0; } while (0)
 #if NOMAD_BENCH
 static bool benchApplySndBuf(AsyncWebServerRequest *request);   // NomadBench.h
 static void benchApplyBootRadio();                               // NomadBench.h
@@ -614,6 +621,7 @@ static String nomadTuningJson() {
   j += ",\"bench\":" + String((int)NOMAD_BENCH);
   j += ",\"mediaSndbuf\":" + String((unsigned)g_nomadSndCap);
   j += ",\"mediaSndbufPool\":" + String((unsigned)g_nomadSndPool);
+  j += ",\"mediaSndbufGranted\":" + String((unsigned)g_nomadSndGranted);
   j += ",\"sndbufDmaGuard\":" + String((int)NOMAD_SNDBUF_DMA_GUARD);
   j += ",\"coreSndbuf\":" + String((unsigned)TCP_SND_BUF);
   j += ",\"tcpMss\":" + String((unsigned)TCP_MSS);
@@ -3440,10 +3448,14 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
   // position as their progress
   const uint32_t actId = (isMediaStream || download)
       ? nomadActNote(request, filePath, fileSize, endByte, download, streamPos) : 0;
+  // what this reply was granted from the send-buffer budget, handed back when it closes
+  auto sndGrant = std::make_shared<uint32_t>(0);
   {
     const uint32_t token = slot.token;
     const int held = slot.release();   // -1 with no slot, which mediaSlotGive ignores
-    request->onDisconnect([held, token, actId, request, streamId]() {
+    request->onDisconnect([held, token, actId, request, streamId, sndGrant]() {
+      nomadSndGrantReturn(*sndGrant);
+      *sndGrant = 0;
       mediaSlotGive(held, token);
       nomadActGone(actId, request);
       streamReplyDone(streamId);
@@ -3457,14 +3469,24 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
   if (!benchApplySndBuf(request))
 #endif
   {
-    const int films = inFlightMediaResponses > 0 ? inFlightMediaResponses : 1;
+    int films = inFlightMediaResponses > 0 ? inFlightMediaResponses : 1;
+#if NOMAD_SNDBUF_DMA_GUARD
+    // A share is set once, when its film starts, and never shrinks. Dividing by the films
+    // open at that moment gave the first few the full cap each and let the total run to
+    // slots x cap. So divide by at least the number of films planned for, and keep a
+    // running total so the windows together never exceed the pool.
+    if (films < NOMAD_SNDBUF_PLAN_FILMS) films = NOMAD_SNDBUF_PLAN_FILMS;
+#endif
     uint32_t share = g_nomadSndPool / (uint32_t)films;
     if (share > g_nomadSndCap) share = g_nomadSndCap;
 #if NOMAD_SNDBUF_DMA_GUARD
+    const uint32_t left = g_nomadSndPool > g_nomadSndGranted ? g_nomadSndPool - g_nomadSndGranted : 0;
+    if (share > left) share = left;
     // whole segments (a part segment left over goes out as a short frame of its own), and
     // no raise at all while DMA memory is short: the card and the radio link need it more
     share -= share % TCP_MSS;
     if (share > 5744 && streamDmaFree() < STREAM_DMA_FLOOR + share) share = 0;
+    if (share > 5744) { *sndGrant = share; g_nomadSndGranted += share; }
 #endif
     nomadRaiseSndBuf(request, share > 5744 ? share : 0);
   }
