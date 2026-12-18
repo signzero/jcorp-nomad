@@ -339,4 +339,13 @@
 #define NOMAD_SD_SINGLE_LOOKUP (BACKSEAT ? 1 : 0)
 #endif
 
+// 1 = UiTask's 8,192-byte stack comes out of PSRAM instead of internal RAM. Only when
+// there is no screen to drive (NOMAD_USE_LVGL 0): then the task's whole job is the hotspot
+// up/down log line, the chip temperature every 12 s and the client count, none of which
+// touch SPI, DMA or flash. With LVGL in the build it is ignored and the stack stays
+// internal, as upstream has it. Upstream: 0.
+#ifndef BACKSEAT_UITASK_PSRAM
+#define BACKSEAT_UITASK_PSRAM (BACKSEAT ? 1 : 0)
+#endif
+
 #endif  // BACKSEAT_CONFIG_H

@@ -9083,7 +9083,7 @@ attachInterrupt(NOMAD_BOOT_BUTTON_PIN, [](){
 #endif
 
     // UI / background task: lower frequency, handles status updates, temp, SDBAR, client count
-    t = xTaskCreatePinnedToCore(+[](void *param){
+    const TaskFunction_t uiTaskFn = +[](void *param){
       (void)param;
       uint32_t lastUpdateTimeLocal = 0;
       uint32_t lastTempReadingLocal = 0;
@@ -9114,7 +9114,15 @@ attachInterrupt(NOMAD_BOOT_BUTTON_PIN, [](){
         vTaskDelay(pdMS_TO_TICKS(200));
       }
       vTaskDelete(NULL);
-    }, "UiTask", 8 * 1024, NULL, 1, NULL, 1); // 6KB hit a stack canary crash at boot
+    };
+#if BACKSEAT_UITASK_PSRAM && !NOMAD_USE_LVGL
+    // Backseat, no screen: nothing left in this task drives SPI, DMA or flash (the lv_*
+    // calls are NomadHeadless.h's empty stand-ins), so its stack can live in PSRAM like the
+    // other background tasks'. It never exits, so nomadTaskExit() doesn't come into it.
+    t = nomadCreateTask(uiTaskFn, "UiTask", 8 * 1024, NULL, 1, NULL, 1);
+#else
+    t = xTaskCreatePinnedToCore(uiTaskFn, "UiTask", 8 * 1024, NULL, 1, NULL, 1); // 6KB hit a stack canary crash at boot
+#endif
     if (t == pdPASS) {
       webLog("[SYSTEM] UI/background task started", "success");
     } else {
