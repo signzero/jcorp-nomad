@@ -91,6 +91,14 @@
 #ifndef NOMAD_FEAT_ETHERNET
 #define NOMAD_FEAT_ETHERNET   1
 #endif
+// Headless: on a board with no screen (NOMAD_HAS_DISPLAY 0, the P4s) don't run LVGL at
+// all. Upstream runs it into a sink: a 48 KB LVGL heap and draw buffers in internal RAM,
+// a 5 ms tick timer and a 100 Hz pump task. A board with a screen is unaffected.
+#ifndef NOMAD_FEAT_HEADLESS
+#define NOMAD_FEAT_HEADLESS   BACKSEAT
+#endif
+// Derived, evaluated where used (NOMAD_HAS_DISPLAY comes from nomad_board.h, later).
+#define NOMAD_USE_LVGL (NOMAD_HAS_DISPLAY || !NOMAD_FEAT_HEADLESS)
 
 // ---- Section 2: media-only interface defaults --------------------------------------
 

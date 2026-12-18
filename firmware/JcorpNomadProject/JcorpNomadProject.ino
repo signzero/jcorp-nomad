@@ -42,6 +42,7 @@
 #include "LVGL_Driver.h"
 #include "ui.h" 
 #include "RGB_lamp.h"
+#include "NomadHeadless.h" // Backseat: no LVGL at all on a board with no screen (after ui.h)
 #include <SPIFFS.h>
 #include <Preferences.h>
 #include "esp_wifi.h"
@@ -6445,6 +6446,7 @@ nomadFsSelfTest();   // test builds only, see the function
       }
     }
 
+#if NOMAD_USE_LVGL   // headless: no queue, no lock, lvglSendMsg() and LvglLock do nothing
     if (!lvglQueue) {
       lvglQueue = xQueueCreate(4, sizeof(LvglMsg));
       if (!lvglQueue) {
@@ -6455,6 +6457,7 @@ nomadFsSelfTest();   // test builds only, see the function
     }
 
     if (!lvglMutex) lvglMutex = xSemaphoreCreateRecursiveMutex();
+#endif
     if (!g_taskReapQueue) g_taskReapQueue = xQueueCreate(8, sizeof(TaskHandle_t));
 
     // make the log mutex before the web server comes up so log writers cant race the reader
@@ -8956,6 +8959,7 @@ attachInterrupt(NOMAD_BOOT_BUTTON_PIN, [](){
   {
     BaseType_t t;
 
+#if NOMAD_USE_LVGL || NOMAD_HAS_RGB_LED   // headless with no LED: no pump task
     t = xTaskCreatePinnedToCore(+[](void *param){
       (void)param;
       for (;;) {
@@ -8985,6 +8989,7 @@ attachInterrupt(NOMAD_BOOT_BUTTON_PIN, [](){
     } else {
       webLog("[SYSTEM] Failed to start streaming task", "error");
     }
+#endif
 
     // UI / background task: lower frequency, handles status updates, temp, SDBAR, client count
     t = xTaskCreatePinnedToCore(+[](void *param){
@@ -9157,11 +9162,13 @@ void loop() {
     }
     // StreamingTask pumps LVGL and the rainbow at 100 Hz. loop() only steps in if that
     // task never started, two tasks in lv_timer_handler() at once is trouble.
+#if NOMAD_USE_LVGL || NOMAD_HAS_RGB_LED   // headless with no LED: nothing to pump
     if (!g_lvglPumpTaskUp) {
       LvglLock lock;
       Timer_Loop();
       if (currentLEDMode == 1) RGB_Lamp_Loop(2);
     }
+#endif
     // Ahead of the recovery gate below, which returns early. This is the only thing that
     // mounts or drops the USB half of the library, and with no card it's the only storage.
     nomadPollUsbVolume();
