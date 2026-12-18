@@ -89,7 +89,7 @@ static uint32_t g_bsLowSince = 0;
 static uint32_t g_bsMinDmaBlock = UINT32_MAX, g_bsMinIntBlock = UINT32_MAX;
 
 // self-request
-static uint32_t g_bsProbeFails = 0, g_bsProbeFailTotal = 0, g_bsProbeOk = 0, g_bsProbeLastMs = 0, g_bsProbeSkipped = 0;
+static uint32_t g_bsProbeFails = 0, g_bsProbeFailTotal = 0, g_bsProbeOk = 0, g_bsProbeLastMs = 0, g_bsProbeSkipped = 0, g_bsProbeSkipRun = 0;
 
 // restarts
 static bool g_bsHeld = false;                    // limit reached: log, don't restart
@@ -112,9 +112,16 @@ static bool bsStreamsFlowing() {
 }
 
 // Something is being written to the card that a restart would cut short: the index, covers,
-// or an upload. activeUploads is only sized here, never walked, so no lock is needed.
+// or an upload (nomadUploadsActive is in the sketch, beside the upload table). Unlike a film
+// or a firmware write, these flags stay set if the task behind them is the thing that hung,
+// so a restart only waits for them for BACKSEAT_CARD_WAIT_S, counted from when it first wanted to.
+static bool nomadUploadsActive();
+static uint32_t g_bsCardWaitSince = 0;
 static bool bsCardWriting() {
-  return indexingInProgress || nomadThumbsBusy() || !activeUploads.empty();
+  if (!(indexingInProgress || nomadThumbsBusy() || nomadUploadsActive())) { g_bsCardWaitSince = 0; return false; }
+  const uint32_t now = millis();
+  if (!g_bsCardWaitSince) g_bsCardWaitSince = now ? now : 1;
+  return bsSince(now, g_bsCardWaitSince) < BACKSEAT_CARD_WAIT_S * 1000UL;
 }
 
 // Something is being written to flash that a restart would spoil.
@@ -342,7 +349,7 @@ static void bsSupervisorTask(void *) {
 
     // a long quiet run: earlier restarts stop counting towards the limit
     if (now > 30UL * 60 * 1000 && g_bsRtc.autoRun) { g_bsRtc.autoRun = 0; g_bsHeld = false; }
-    if (!bsStreamsFlowing() && !bsFlashBusy() && !bsCardWriting()) g_bsWaiting[0] = 0;
+    if (!bsStreamsFlowing() && !bsFlashBusy() && !g_bsCardWaitSince) g_bsWaiting[0] = 0;
 
 #if BACKSEAT_LOGS
     if (now - lastHook > 10000) { lastHook = now; bsLogHookRom(); }
@@ -385,8 +392,12 @@ static void bsSupervisorTask(void *) {
       if (!bsFlashBusy()) {
         const int probe = bsProbe();
         if (probe < 0) {
-          g_bsProbeSkipped++;   // couldn't ask: neither a pass nor a failure
+          g_bsProbeSkipped++;   // couldn't ask: neither a pass nor a failure...
+          // ...unless it goes on and on: no free connection for ten minutes means nobody
+          // new can reach the server either
+          if (++g_bsProbeSkipRun >= 20) { g_bsProbeSkipRun = 0; g_bsProbeFails = BACKSEAT_PROBE_FAILS; }
         } else if (probe) {
+          g_bsProbeSkipRun = 0;
           if (g_bsProbeFails >= 2) webLogf("info", "Backseat: the web server answers again");
           g_bsProbeFails = 0;
           g_bsProbeOk++;

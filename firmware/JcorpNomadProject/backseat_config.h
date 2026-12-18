@@ -292,6 +292,10 @@
 #ifndef BACKSEAT_PROBE_FAILS
 #define BACKSEAT_PROBE_FAILS 6
 #endif
+// How long a restart waits for the card to stop being written (index, covers, an upload).
+#ifndef BACKSEAT_CARD_WAIT_S
+#define BACKSEAT_CARD_WAIT_S 300
+#endif
 #ifndef BACKSEAT_RESTART_LIMIT
 #define BACKSEAT_RESTART_LIMIT 4
 #endif

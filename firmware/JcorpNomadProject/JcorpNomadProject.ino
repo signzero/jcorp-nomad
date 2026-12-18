@@ -6227,6 +6227,8 @@ struct NomadUpload {
   const char *failMsg = "";
 };
 static std::map<AsyncWebServerRequest *, NomadUpload> g_uploads;
+// for the Backseat supervisor: only sized, never walked, so it takes no lock
+static bool nomadUploadsActive() { return !g_uploads.empty(); }
 
 // .<name>.<total>.nomad-part: hidden, so no index or listing shows it, and tied to the
 // size, so a different file under the same name never resumes onto it
