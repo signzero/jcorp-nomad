@@ -18,6 +18,8 @@
 #   ./build-p4.sh --ui-image   build only the interface image and say what is in it (no
 #                              compile, no flashing; --nano for the NANO's partition)
 #   ./build-p4.sh --no-ui      skip the interface image entirely
+#   ./build-p4.sh --no-ui-gzip the interface image as upstream builds it: plain files only
+#   ./build-p4.sh --ui-gzip    pre-compressed image (the Backseat default, see below)
 #   ./build-p4.sh --upload -p /dev/ttyACM1
 #   ./build-p4.sh --selftest --upload   # run a thumbnail pass at boot, for testing
 #   ./build-p4.sh --fstest --upload     # run the storage self-test at boot, likewise
@@ -27,7 +29,13 @@
 #   ./build-p4.sh --prev3      target a pre-v3 P4 chip (drops ChipVariant=postv3)
 #
 # Environment: NOMAD_BUILD_DIR (default /tmp/nomad-build), NOMAD_EXTRA_DEFS ("-DFOO=1 ..."),
-# ARDUINO_CLI, MKLITTLEFS (path to mklittlefs), ESPTOOL (path to esptool).
+# ARDUINO_CLI, MKLITTLEFS (path to mklittlefs), ESPTOOL (path to esptool), NOMAD_UI_GZIP (0/1).
+#
+# The interface image matches the firmware's NOMAD_UI_GZIP (backseat_config.h, Section 7).
+# In order: --ui-gzip / --no-ui-gzip, then NOMAD_UI_GZIP=0/1 in the environment, then
+# -DNOMAD_UI_GZIP=N in NOMAD_EXTRA_DEFS, then -DBACKSEAT=0 in NOMAD_EXTRA_DEFS (plain, as
+# upstream), else 1. A flag or the environment variable is passed on to the compile as
+# -DNOMAD_UI_GZIP=N, so one command can't build a firmware and an image that disagree.
 #
 # The interface ships WITH the firmware. It is built into a LittleFS image straight from
 # this repo's SD_Card_Template/, so a board always serves what is in the tree and never
@@ -63,6 +71,7 @@ SELFTEST_DEF=""
 FSTEST=0
 RADIO_OFF=0
 SETUP=0
+UIGZIP_ARG=""
 CHIPVAR="ChipVariant=postv3,"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -71,6 +80,8 @@ while [ $# -gt 0 ]; do
     --p4)      TARGET=p4 ;;
     --nano)    TARGET=p4; P4BOARD=nano ;;
     --no-ui)   UIIMAGE=0 ;;
+    --ui-gzip)    UIGZIP_ARG=1 ;;
+    --no-ui-gzip) UIGZIP_ARG=0 ;;
     --ui-only) UIONLY=1; UPLOAD=1 ;;
     --ui-image) UIIMAGEONLY=1 ;;
     -p)        PORT="$2"; shift ;;
@@ -98,6 +109,25 @@ done
 [ "$P4BOARD" = "nano" ] && SELFTEST_DEF="$SELFTEST_DEF -DNOMAD_BOARD_P4_NANO=1"
 # NOMAD_EXTRA_DEFS="-DFOO=1 ..." adds test defines without a flag of their own
 SELFTEST_DEF="$SELFTEST_DEF ${NOMAD_EXTRA_DEFS:-}"
+
+# Pre-compressed interface image or plain: the firmware's NOMAD_UI_GZIP, worked out the
+# way the header does (order in the usage text above).
+UI_GZIP="${UIGZIP_ARG:-${NOMAD_UI_GZIP:-}}"
+case "$UI_GZIP" in
+  0|1) case " ${NOMAD_EXTRA_DEFS:-} " in
+         *" -DNOMAD_UI_GZIP=$UI_GZIP "*) ;;
+         *-DNOMAD_UI_GZIP=*) echo "NOMAD_EXTRA_DEFS sets -DNOMAD_UI_GZIP but the flag or environment asks for $UI_GZIP" >&2; exit 2 ;;
+         *) SELFTEST_DEF="$SELFTEST_DEF -DNOMAD_UI_GZIP=$UI_GZIP" ;;
+       esac ;;
+  "") case " ${NOMAD_EXTRA_DEFS:-} " in
+        *" -DNOMAD_UI_GZIP=0 "*) UI_GZIP=0 ;;
+        *" -DNOMAD_UI_GZIP=1 "*) UI_GZIP=1 ;;
+        *-DNOMAD_UI_GZIP=*) echo "NOMAD_EXTRA_DEFS: -DNOMAD_UI_GZIP must be 0 or 1" >&2; exit 2 ;;
+        *" -DBACKSEAT=0 "*) UI_GZIP=0 ;;
+        *) UI_GZIP=1 ;;
+      esac ;;
+  *) echo "NOMAD_UI_GZIP must be 0 or 1, not '$UI_GZIP'" >&2; exit 2 ;;
+esac
 
 # Where arduino-cli keeps cores, tools and libraries.
 if [ -n "${ARDUINO_DIRECTORIES_DATA:-}" ]; then
@@ -252,6 +282,16 @@ mkdir -p "$BUILDPATH"
 # engines, each only used to open something that's on the card anyway. The rest is ~3 MB,
 # which leaves room on both boards for the interface updater to stage a new copy.
 #
+# With UI_GZIP=1 (the firmware's NOMAD_UI_GZIP) the image also carries "<file>.gz" beside
+# each html/css/js/json/svg/txt/ico file, and the firmware sends that one to a browser that takes
+# gzip. The plain files stay: flash has the room (about 3.4 MB of 9.9 with both), and they
+# are what a client without gzip, the updater's hashes and the firmware's own lookups use.
+# So the 200 KB limit stays on the plain size, which is also the only size the firmware's
+# sync and updater know. The image's HTML then names each local script, style and image by
+# its content ("x.js?v=50" becomes "x.js?v=50-h<8 hex of its SHA-256>"), which is what lets
+# the firmware call those URLs immutable. The build id is taken from the plain files, so
+# it doesn't depend on which gzip made the copies.
+#
 # Partition geometry is set per board above, from the scheme's own CSV (the "spiffs"
 # line of default_32MB.csv for WIFI6, the "ffat" line of app3M_fat9M_16MB.csv for NANO).
 # It must match the scheme in the FQBN. The image is written to a raw offset, so a
@@ -302,11 +342,71 @@ build_ui_image() {
   find "$STAGE" -depth -type d -empty -delete
   mkdir -p "$STAGE"
 
+  if [ "$UI_GZIP" = 1 ]; then
+    # Name every local script, style and image a page loads by its content: src= and href=
+    # in the staged HTML, with no query or only ?v=, that resolve to a staged file which
+    # isn't a page. Files left on the card keep their URLs (they aren't in the stage).
+    python3 -I - "$STAGE" <<'PY'
+import hashlib, os, re, sys
+stage = os.path.realpath(sys.argv[1])
+attr = re.compile(r"""((?:src|href)\s*=\s*)(["'])([^"'<>\s?#$:{}]+)(?:\?v=([A-Za-z0-9._-]+))?\2""")
+tags = {}
+def tag(path):
+    if path not in tags:
+        with open(path, "rb") as f:
+            tags[path] = "h" + hashlib.sha256(f.read()).hexdigest()[:8]
+    return tags[path]
+refs = 0
+for d, _, names in os.walk(stage):
+    for name in names:
+        if not name.endswith(".html"):
+            continue
+        page = os.path.join(d, name)
+        with open(page, encoding="utf-8", newline="") as f:
+            text = f.read()
+        def sub(m):
+            global refs
+            url = m.group(3)
+            target = os.path.realpath(os.path.join(stage if url.startswith("/") else d, url.lstrip("/")))
+            if not target.startswith(stage + os.sep) or not os.path.isfile(target) or target.endswith(".html"):
+                return m.group(0)
+            refs += 1
+            v = (m.group(4) + "-" if m.group(4) else "") + tag(target)
+            return m.group(1) + m.group(2) + url + "?v=" + v + m.group(2)
+        new = attr.sub(sub, text)
+        if new != text:
+            with open(page, "w", encoding="utf-8", newline="") as f:
+                f.write(new)
+print("    %d references in the pages now carry a content hash (%d files)" % (refs, len(tags)))
+PY
+  fi
+
   # A build id the firmware can report, so you can see which interface a board is serving
   # without trusting the flashing procedure. Content-derived, so rebuilding an unchanged
   # tree gives the same id.
   local ID
   ID=$(cd "$STAGE" && find . -type f ! -name .uiversion | LC_ALL=C sort | while IFS= read -r f; do cat "$f"; done | sha256 | cut -c1-12)
+  # The gzip copies, after the id (it must not depend on the gzip at hand). -n: no name or
+  # time in the header, so the same tree gives the same bytes. A copy that doesn't save a
+  # tenth isn't worth its flash (which is also what leaves out an .ico that is PNG inside).
+  local GZN=0 GZPLAIN=0 GZBYTES=0 GZLIST="$UI_DIR/ui-gzip.txt" z g
+  : > "$GZLIST"
+  if [ "$UI_GZIP" = 1 ]; then
+    ( cd "$STAGE" && find . -type f \( -name '*.html' -o -name '*.css' -o -name '*.js' -o -name '*.mjs' \
+        -o -name '*.json' -o -name '*.svg' -o -name '*.txt' -o -name '*.ico' \) | sed 's|^\./||' | LC_ALL=C sort ) > "$GZLIST.all"
+    while IFS= read -r f; do
+      gzip -9 -n -c "$STAGE/$f" > "$STAGE/$f.gz"
+      z=$(fsize "$STAGE/$f"); g=$(fsize "$STAGE/$f.gz")
+      if [ $((g * 10)) -le $((z * 9)) ]; then
+        GZN=$((GZN + 1)); GZPLAIN=$((GZPLAIN + z)); GZBYTES=$((GZBYTES + g))
+        printf '%s %s %s\n' "$z" "$g" "$f" >> "$GZLIST"
+      else
+        rm -f "$STAGE/$f.gz"
+      fi
+    done < "$GZLIST.all"
+    rm -f "$GZLIST.all"
+  fi
+
   # file count, bytes of file content, and bytes rounded up to 4 KB blocks (python3 is
   # already needed above; find -printf, du -b and wc -l padding differ on macOS)
   local COUNT BYTES BLOCKS STATS
@@ -336,6 +436,11 @@ print(n,b,k*4096)' "$STAGE")
   fi
   echo "=== interface image: $COUNT files, $BYTES bytes (~$BLOCKS in 4 KB blocks) of $((UI_PART_SIZE)), id $ID ==="
   echo "    $UI_IMAGE"
+  if [ "$UI_GZIP" = 1 ]; then
+    echo "    gzip copies: $GZN files, $GZPLAIN bytes plain go out as $GZBYTES (list: $GZLIST)"
+  else
+    echo "    plain files only (NOMAD_UI_GZIP=0)"
+  fi
   local LEFTN LEFTB
   LEFTN=$(wc -l < "$LEFT" | tr -d ' ')
   LEFTB=$(cd "$UI_SRC" && while IFS= read -r f; do fsize "$f"; done < "$LEFT" | awk '{t += $1} END {print t + 0}')
