@@ -89,7 +89,7 @@ static uint32_t g_bsLowSince = 0;
 static uint32_t g_bsMinDmaBlock = UINT32_MAX, g_bsMinIntBlock = UINT32_MAX;
 
 // self-request
-static uint32_t g_bsProbeFails = 0, g_bsProbeFailTotal = 0, g_bsProbeOk = 0, g_bsProbeLastMs = 0;
+static uint32_t g_bsProbeFails = 0, g_bsProbeFailTotal = 0, g_bsProbeOk = 0, g_bsProbeLastMs = 0, g_bsProbeSkipped = 0;
 
 // restarts
 static bool g_bsHeld = false;                    // limit reached: log, don't restart
@@ -98,9 +98,23 @@ static uint32_t g_bsNvsBoots = 0, g_bsNvsCrashes = 0;
 
 // ---- helpers --------------------------------------------------------------------------
 
+// Milliseconds from t to now, for a t another task writes: that task may stamp it after
+// this one read the clock, and a plain unsigned subtraction would then wrap to 49 days.
+static inline uint32_t bsSince(uint32_t now, uint32_t t) {
+  const int32_t d = (int32_t)(now - t);
+  return d > 0 ? (uint32_t)d : 0;
+}
+
 // A film is moving bytes: a media reply is open and a fill touched the card recently.
 static bool bsStreamsFlowing() {
-  return inFlightMediaResponses > 0 && (millis() - lastStreamIoMs) < 15000UL;
+  const uint32_t io = lastStreamIoMs;
+  return inFlightMediaResponses > 0 && bsSince(millis(), io) < 15000UL;
+}
+
+// Something is being written to the card that a restart would cut short: the index, covers,
+// or an upload. activeUploads is only sized here, never walked, so no lock is needed.
+static bool bsCardWriting() {
+  return indexingInProgress || nomadThumbsBusy() || !activeUploads.empty();
 }
 
 // Something is being written to flash that a restart would spoil.
@@ -117,11 +131,12 @@ static void bsWdtFeed() {
 }
 
 // Restart now if nothing forbids it. Returns false when it has to wait or is held back.
-static bool bsRestart(const char *why) {
-  if (bsStreamsFlowing() || bsFlashBusy()) {
-    if (strcmp(g_bsWaiting, why) != 0) {
-      strlcpy(g_bsWaiting, why, sizeof(g_bsWaiting));
-      webLogf("warning", "Backseat: would restart (%s), waiting while a film plays or firmware is written", why);
+// key names the cause and is what "already said so" goes by; why may carry a counter.
+static bool bsRestart(const char *key, const char *why) {
+  if (bsStreamsFlowing() || bsFlashBusy() || bsCardWriting()) {
+    if (strcmp(g_bsWaiting, key) != 0) {
+      strlcpy(g_bsWaiting, key, sizeof(g_bsWaiting));
+      webLogf("warning", "Backseat: would restart (%s), waiting while a film plays or the card or firmware is written", why);
     }
     return false;
   }
@@ -139,6 +154,9 @@ static bool bsRestart(const char *why) {
   g_bsRtc.autoPending = 1;
   webLogf("error", "Backseat: restarting, %s", why);
   vTaskDelay(pdMS_TO_TICKS(500));   // the line reaches serial and the RTC log
+  // hold the card lock over the restart so no write is cut in half; if it can't be had in
+  // 3 s whatever holds it is part of what's wrong, and the restart goes ahead
+  if (sdMutex) xSemaphoreTake(sdMutex, pdMS_TO_TICKS(3000));
   esp_restart();
   return true;
 }
@@ -238,16 +256,19 @@ static void bsDhcpCheck() {
 #if BACKSEAT_AUTO_RESTART && BACKSEAT_PROBE_S > 0
 // GET /health?probe=1 from 127.0.0.1. Each wait is a few seconds and the watchdog is fed
 // between them, so the probe can't trip it.
-static bool bsProbe() {
+// 1 = answered, 0 = no answer, -1 = couldn't ask (no socket or connection slot free on this
+// side: lwIP has 16 of each and paused players hold them, which says nothing about the server).
+static int bsProbe() {
   int s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  if (s < 0) return false;
-  bool ok = false;
+  if (s < 0) return -1;
+  int ok = 0;
   struct sockaddr_in a = {};
   a.sin_family = AF_INET;
   a.sin_port = htons(80);
   a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK);
   int r = connect(s, (struct sockaddr *)&a, sizeof(a));
+  if (r != 0 && (errno == ENOBUFS || errno == ENOMEM || errno == ENFILE || errno == EMFILE)) ok = -1;
   if (r == 0 || errno == EINPROGRESS) {
     fd_set w;
     FD_ZERO(&w);
@@ -274,7 +295,7 @@ static bool bsProbe() {
             got += n;
             bsWdtFeed();
           }
-          ok = got >= 12 && strncmp(buf, "HTTP/1.", 7) == 0 && strncmp(buf + 9, "200", 3) == 0;
+          ok = (got >= 12 && strncmp(buf, "HTTP/1.", 7) == 0 && strncmp(buf + 9, "200", 3) == 0) ? 1 : 0;
         }
       }
     }
@@ -298,10 +319,15 @@ static void bsSupervisorTask(void *) {
     bsWdtFeed();
     const uint32_t now = millis();
 
-    // memory, every second: the lowest largest-block is what the health page can't get later
+    // memory: the lowest largest-block is what the health page can't get later. Finding the
+    // largest block walks the whole heap with interrupts off, so that part is every 5 s.
     const uint32_t intFree = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
-    const uint32_t intBlock = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
-    const uint32_t dmaBlock = heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    static uint32_t intBlock = UINT32_MAX, dmaBlock = UINT32_MAX, lastWalk = 0;
+    if (!lastWalk || now - lastWalk >= 5000) {
+      lastWalk = now ? now : 1;
+      intBlock = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+      dmaBlock = heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    }
     if (dmaBlock < g_bsMinDmaBlock) g_bsMinDmaBlock = dmaBlock;
     if (intBlock < g_bsMinIntBlock) g_bsMinIntBlock = intBlock;
     const bool low = intFree < BACKSEAT_HEAP_FLOOR_KB * 1024UL || dmaBlock < BACKSEAT_DMA_FLOOR_KB * 1024UL;
@@ -316,7 +342,7 @@ static void bsSupervisorTask(void *) {
 
     // a long quiet run: earlier restarts stop counting towards the limit
     if (now > 30UL * 60 * 1000 && g_bsRtc.autoRun) { g_bsRtc.autoRun = 0; g_bsHeld = false; }
-    if (!bsStreamsFlowing() && !bsFlashBusy()) g_bsWaiting[0] = 0;
+    if (!bsStreamsFlowing() && !bsFlashBusy() && !bsCardWriting()) g_bsWaiting[0] = 0;
 
 #if BACKSEAT_LOGS
     if (now - lastHook > 10000) { lastHook = now; bsLogHookRom(); }
@@ -347,15 +373,20 @@ static void bsSupervisorTask(void *) {
     if (g_bsLowSince && now - g_bsLowSince > BACKSEAT_HEAP_FLOOR_S * 1000UL) {
       char why[64];
       snprintf(why, sizeof(why), "memory under its floor for %us", (unsigned)((now - g_bsLowSince) / 1000));
-      bsRestart(why);
+      bsRestart("memory", why);
     }
-    if (g_bsApArmed && !g_bsApUp && g_bsApDownSince && now - g_bsApDownSince > BACKSEAT_AP_DOWN_S * 1000UL)
-      bsRestart("the hotspot stayed down");
+    // the event tasks stamp g_bsApDownSince, possibly after now was read: bsSince, not a bare subtraction
+    const uint32_t apDown = g_bsApDownSince;
+    if (g_bsApArmed && !g_bsApUp && apDown && bsSince(millis(), apDown) > BACKSEAT_AP_DOWN_S * 1000UL)
+      bsRestart("hotspot", "the hotspot stayed down");
 #if BACKSEAT_PROBE_S > 0
     if (now > 120000 && now - g_bsProbeLastMs > BACKSEAT_PROBE_S * 1000UL) {
       g_bsProbeLastMs = now;
       if (!bsFlashBusy()) {
-        if (bsProbe()) {
+        const int probe = bsProbe();
+        if (probe < 0) {
+          g_bsProbeSkipped++;   // couldn't ask: neither a pass nor a failure
+        } else if (probe) {
           if (g_bsProbeFails >= 2) webLogf("info", "Backseat: the web server answers again");
           g_bsProbeFails = 0;
           g_bsProbeOk++;
@@ -367,16 +398,20 @@ static void bsSupervisorTask(void *) {
         bsWdtFeed();
       }
     }
-    if (g_bsProbeFails >= BACKSEAT_PROBE_FAILS) bsRestart("the web server stopped answering");
+    if (g_bsProbeFails >= BACKSEAT_PROBE_FAILS) bsRestart("probe", "the web server stopped answering");
 #endif
 #endif
 
 #if BACKSEAT_WDT
+    // loop() stamps its beat every pass on another task, usually after `now` above was read
+    // (the probe alone can take seconds). Read the beat first, then the clock, and take the
+    // difference signed, or a healthy board looks stuck for 49 days.
     const uint32_t beat = g_bsLoopBeat;
-    if (beat && now - beat > BACKSEAT_LOOP_STALL_S * 1000UL) {
+    const uint32_t stalled = bsSince(millis(), beat);
+    if (beat && stalled > BACKSEAT_LOOP_STALL_S * 1000UL) {
       char why[64];
-      snprintf(why, sizeof(why), "loop() stuck for %us", (unsigned)((now - beat) / 1000));
-      bsRestart(why);
+      snprintf(why, sizeof(why), "loop() stuck for %us", (unsigned)(stalled / 1000));
+      bsRestart("loop", why);
     }
 #endif
   }
@@ -506,6 +541,7 @@ static String bsHealthJson(bool full) {
     wd["probeOk"] = g_bsProbeOk;
     wd["probeFails"] = g_bsProbeFails;
     wd["probeFailTotal"] = g_bsProbeFailTotal;
+    wd["probeSkipped"] = g_bsProbeSkipped;
 
 #if BACKSEAT_LOGS
     JsonObject lg = d["logs"].to<JsonObject>();
