@@ -105,7 +105,7 @@ static void nomadSafeBoot() {
     g_safeMagic = SAFE_MAGIC;
     g_crashRun = 0;
   }
-  if (resetIsCrash(rr)) g_crashRun++;
+  if (resetIsCrash(rr) || bsAutoRestarted()) g_crashRun++;   // Backseat: its own restarts count too (BackseatLog.h)
   else g_crashRun = 0;
   g_crashRunAtBoot = g_crashRun;
   g_safeMode = g_crashRun >= SAFE_AFTER;
