@@ -274,7 +274,7 @@ const NomadUI = {
     try {
       const r = await fetch('/api/ui-config?_=' + Date.now(), { cache: 'no-store' });
       if (r.ok) {
-        try { this._cfg = JSON.parse(await r.text()) || {}; return this._cfg; }
+        try { this._cfg = this._foldOff(JSON.parse(await r.text()) || {}); return this._cfg; }
         catch(e){ /* captive portal HTML from old firmware, use the file */ }
       }
     } catch(e){}
@@ -284,6 +284,14 @@ const NomadUI = {
     } catch(e){ this._cfg = {}; }
     return this._cfg;
   },
+  /* Pages the firmware was built without (featuresOff, Backseat builds) count as hidden
+     pages everywhere: menu tiles, search, the chat button. Never sent back to the firmware. */
+  _foldOff(cfg){
+    const off = Array.isArray(cfg.featuresOff) ? cfg.featuresOff : [];
+    if (off.length) cfg.hiddenPages = [...new Set([...(Array.isArray(cfg.hiddenPages) ? cfg.hiddenPages : []), ...off])];
+    return cfg;
+  },
+  featureOff(cfg, key){ return Array.isArray(cfg && cfg.featuresOff) && cfg.featuresOff.includes(key); },
   /* Downloads off is <body class="nomad-no-dl"> plus a rule hiding anything marked data-dl.
      Inline display:none loses to page CSS with !important, and the class also covers rows
      rendered later. The old id list still works. */

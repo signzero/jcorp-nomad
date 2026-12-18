@@ -632,6 +632,8 @@ function showMovieOptions(movie){
     closeModal();
     startDownload(movie);
   };
+  // a build without Watch together (featuresOff, Backseat) doesn't offer it
+  NomadUI.config().then(c => { if ((c.featuresOff || []).includes('party')) document.getElementById('togetherButton').style.display = 'none'; });
   // host a watch party of this film: the code to share comes up straight away
   document.getElementById('togetherButton').onclick = () => {
     let cover = '';

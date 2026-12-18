@@ -452,7 +452,10 @@ static void nomadFirmwareRegister(AsyncWebServer &server) {
     d["spare"] = esp_ota_get_next_update_partition(nullptr) != nullptr;
     d["signed"] = NOMAD_FW_PUBKEY_LEN > 0;
     d["wifiMode"] = g_staMode && WiFi.status() == WL_CONNECTED;
-    d["canPull"] = NOMAD_FW_PULL_ANY_MODE || (g_staMode && WiFi.status() == WL_CONNECTED);
+    d["canPull"] = NOMAD_FEAT_NET_UPDATE && (NOMAD_FW_PULL_ANY_MODE || (g_staMode && WiFi.status() == WL_CONNECTED));
+#if !NOMAD_FEAT_NET_UPDATE
+    d["pullBuilt"] = false;   // Backseat: no fetching, the admin panel hides the button
+#endif
     d["proving"] = g_fwProving;
     d["state"] = FW_STATE_NAMES[g_fw.state];
     d["total"] = g_fw.total;
@@ -524,6 +527,7 @@ static void nomadFirmwareRegister(AsyncWebServer &server) {
     b->len = index + len;
   });
 
+#if NOMAD_FEAT_NET_UPDATE   // Backseat: firmware from a file only, no fetching (backseat_config.h)
   server.on("/api/firmware/pull", HTTP_POST, [](AsyncWebServerRequest *r) {
     if (!checkAdminAuth(r)) { r->send(401, "application/json", "{\"error\":\"Unauthorized\"}"); return; }
     if (!(NOMAD_FW_PULL_ANY_MODE || (g_staMode && WiFi.status() == WL_CONNECTED))) {
@@ -542,6 +546,7 @@ static void nomadFirmwareRegister(AsyncWebServer &server) {
     webLogf("info", "Firmware check started");
     r->send(202, "application/json", "{\"state\":\"pulling\"}");
   });
+#endif
 
   server.on("/api/firmware/abort", HTTP_POST, [](AsyncWebServerRequest *r) {
     if (!checkAdminAuth(r)) { r->send(401, "application/json", "{\"error\":\"Unauthorized\"}"); return; }
