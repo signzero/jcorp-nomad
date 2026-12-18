@@ -6052,7 +6052,10 @@ static void sendSdFile(AsyncWebServerRequest *request, const String &filePath, c
     const bool hasGz = fromFlash && nomadUiHas(filePath + ".gz");
     bool gzFlash = hasGz && nomadAcceptsGzip(request);
     if (fromFlash && mime != "text/html" && nomadUiHashTagged(request))
-        cacheControl = "public, max-age=31536000, immutable";
+        // A day, not the customary year: the tag is trusted on its shape, not checked
+        // against the file, so after a partial interface update or a reflash to an older
+        // image a phone could otherwise keep a stale script for as long as this says.
+        cacheControl = "public, max-age=86400";
     if (fromFlash && request->hasHeader("If-None-Match") &&
         request->getHeader("If-None-Match")->value() == nomadUiEtag(gzFlash)) {
         AsyncWebServerResponse *r = request->beginResponse(304);

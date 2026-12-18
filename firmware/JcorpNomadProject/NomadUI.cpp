@@ -158,11 +158,15 @@ bool nomadUiActive() {
 
 static char s_version[24] = {0};
 
+// a flash copy synced by older firmware has no /.uiversion: remember that, so every page
+// request doesn't try the open again
+static bool s_versionMissing = false;
 const char *nomadUiVersion() {
   if (!s_mounted) return "";
   if (s_version[0]) return s_version;
+  if (s_versionMissing) return "";
   File f = LittleFS.open("/.uiversion", "r");
-  if (!f) return "";
+  if (!f) { s_versionMissing = true; return ""; }
   size_t n = f.readBytes(s_version, sizeof(s_version) - 1);
   f.close();
   while (n && (s_version[n - 1] == '\n' || s_version[n - 1] == '\r')) n--;
@@ -251,7 +255,7 @@ void nomadUiNoteUpdated() {
   const String next = cur + "+u" + String(n + 1);
   File f = LittleFS.open("/.uiversion", "w");
   if (f) { f.print(next); f.print('\n'); f.close(); }
-  s_version[0] = 0;
+  s_version[0] = 0; s_versionMissing = false;
   refreshAuthoritative();
 }
 
