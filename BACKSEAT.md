@@ -21,6 +21,29 @@ Goal: a portable car media server that holds about **6 video streams at once**.
 The NANO is chip revision v3.2, which needs Arduino-ESP32 core **3.3.13** (ESP-IDF 5.5)
 with `ChipVariant=postv3`. Core 3.3.3, which upstream pins, cannot target rev v3.
 
+### Building on macOS
+
+`firmware/build-p4.sh` runs on Linux and macOS (the stock bash 3.2 is fine). You need
+`python3` and `arduino-cli`: either `brew install arduino-cli` or Arduino IDE 2, whose
+bundled copy the script finds in `/Applications`. Set `ARDUINO_CLI` to use another one.
+
+```sh
+cd firmware
+./build-p4.sh --setup      # once: installs core 3.3.13 and the pinned libraries
+./build-p4.sh --nano       # compile for the NANO and build the interface image
+./build-p4.sh --nano --upload -p /dev/cu.usbmodemXXXX   # flash firmware + interface
+```
+
+- `--nano` is needed for the NANO; plain `./build-p4.sh` builds for the WIFI6 board.
+- The port is autodetected from `/dev/cu.usbmodem*`, `/dev/cu.usbserial*` and
+  `/dev/cu.wchusbserial*` when `-p` is not given.
+- Data lives in `~/Library/Arduino15` (override with `ARDUINO_DIRECTORIES_DATA`), libraries
+  in `~/Documents/Arduino` (`ARDUINO_DIRECTORIES_USER`).
+- `--prev3` targets older, pre-v3 P4 silicon (drops `ChipVariant=postv3`).
+- `NOMAD_EXTRA_DEFS="-DBACKSEAT=0"` adds defines; `NOMAD_BUILD_DIR` moves the build folder.
+
+CI (`.github/workflows/build-p4.yml`) runs the same script on branches `backseat*`.
+
 ## Licence
 
 Upstream's `esp32-p4` branch is licensed **CC BY-NC-SA 4.0** (see `LICENSE.md`), so this
