@@ -339,6 +339,19 @@
 #define NOMAD_SD_SINGLE_LOOKUP (BACKSEAT ? 1 : 0)
 #endif
 
+// 1 = the exFAT used-space count waits while a film is being served. SdFat's
+// ExFatPartition::freeClusterCount() reads the whole allocation bitmap a 512-byte sector
+// at a time (one bit per cluster: ceil(clusters / 4096) card reads, 477 for a 256 GB card
+// at exFAT's usual 128 KB clusters, 3,815 if it was formatted with 16 KB ones) and NomadSD
+// holds the volume lock for all of it. StorageMonitor redoes it every 5 minutes, films or
+// no films, and every film's next card read waits on that lock inside async_tcp. With 1
+// the last figure is reused while mediaStreamingActive is set (it clears 15 s after the
+// last film byte), so the storage bar can lag an upload made during a film. FAT32 keeps a
+// running count and is not affected. Upstream: 0.
+#ifndef NOMAD_USED_SCAN_WAITS_FOR_FILMS
+#define NOMAD_USED_SCAN_WAITS_FOR_FILMS (BACKSEAT ? 1 : 0)
+#endif
+
 // 1 = UiTask's 8,192-byte stack comes out of PSRAM instead of internal RAM. Only when
 // there is no screen to drive (NOMAD_USE_LVGL 0): then the task's whole job is the hotspot
 // up/down log line, the chip temperature every 12 s and the client count, none of which

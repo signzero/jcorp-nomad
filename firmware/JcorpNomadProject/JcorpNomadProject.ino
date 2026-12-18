@@ -4509,7 +4509,14 @@ bool refreshCachedTotalsFromStat(uint64_t &outStatUsedBytes, uint32_t mutexTimeo
   const unsigned long USED_BYTES_TTL_MS = 5UL * 60UL * 1000UL;
   uint64_t used;
   bool expensive = SD_MMC.isExFat();
-  if (!expensive || !haveUsedBytes || (millis() - lastUsedMs) >= USED_BYTES_TTL_MS) {
+#if NOMAD_USED_SCAN_WAITS_FOR_FILMS
+  // Backseat: not while a film is being served. The walk holds the volume lock the films'
+  // card reads need, so the figure from before is kept until they stop.
+  const bool holdOff = expensive && haveUsedBytes && mediaStreamingActive;
+#else
+  const bool holdOff = false;
+#endif
+  if (!holdOff && (!expensive || !haveUsedBytes || (millis() - lastUsedMs) >= USED_BYTES_TTL_MS)) {
     used = SD_MMC.usedBytes();
     lastUsedBytes = used;
     lastUsedMs = millis();
