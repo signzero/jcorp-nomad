@@ -261,12 +261,64 @@ static void bsLogBegin() {
 // print, printf and println; anything else Serial has needs adding here.
 #if BACKSEAT_LOG_SERIAL
 static inline auto &bsRealSerial() { return Serial; }
+
+// Serial that doesn't hold its caller (BACKSEAT_SERIAL_TXBUF / BACKSEAT_SERIAL_NONBLOCK in
+// backseat_config.h say why). Only where Serial is UART0; with USB CDC on boot it is left be.
+#if !ARDUINO_USB_CDC_ON_BOOT && (BACKSEAT_SERIAL_TXBUF > 0)
+#define BS_SERIAL_RING 1
+#else
+#define BS_SERIAL_RING 0
+#endif
+#if BS_SERIAL_RING && BACKSEAT_SERIAL_NONBLOCK
+#include <driver/uart.h>
+static volatile bool g_bsSerialNoWait = false;     // set when setup() is done
+static volatile uint32_t g_bsSerialDropped = 0;    // bytes left off the UART (they are in /logs)
+static uint32_t g_bsTxBacklog = 0;                 // what the tee has put in the driver's ring and
+static uint32_t g_bsTxAtUs = 0;                    // the UART can't have sent yet, at this time
+static portMUX_TYPE g_bsTxMux = portMUX_INITIALIZER_UNLOCKED;
+// Is there room for n bytes without waiting? The driver's ring is the no-split kind: a write
+// goes in as two items (a 12-byte note and the data), each with an 8-byte header and padded
+// to 4, so n bytes take up to n + 31. That's counted here, as a backlog that empties at
+// 10,000 bytes/s (the wire does 11,520), and only half the ring is ever used, which leaves
+// an item room to fit in one piece wherever the ring's write position is. The driver's own
+// figure is asked as well: it knows of writers that don't come through the tee (the .cpp
+// files' Serial). If either says no the bytes stay off the UART. If both are wrong the
+// write waits for the wire, which is what it did before.
+static bool bsSerialRoom(size_t n) {
+  const uint32_t need = (uint32_t)n + 32;
+  const uint32_t half = (uint32_t)BACKSEAT_SERIAL_TXBUF / 2;
+  size_t drvFree = 0;
+  if (uart_get_tx_buffer_free_size(UART_NUM_0, &drvFree) == ESP_OK && drvFree < half + need) return false;
+  bool ok;
+  portENTER_CRITICAL(&g_bsTxMux);
+  const uint32_t now = micros();
+  const uint32_t sent = (uint32_t)(now - g_bsTxAtUs) / 100;   // a byte per 100 us
+  if (sent >= g_bsTxBacklog) { g_bsTxBacklog = 0; g_bsTxAtUs = now; }
+  else { g_bsTxBacklog -= sent; g_bsTxAtUs += sent * 100; }
+  ok = g_bsTxBacklog + need <= half;
+  if (ok) g_bsTxBacklog += need;
+  portEXIT_CRITICAL(&g_bsTxMux);
+  return ok;
+}
+#define BS_SERIAL_NOWAIT 1
+#else
+#define BS_SERIAL_NOWAIT 0
+#endif
+
 class BsSerialTee : public Print {
  public:
-  void begin(unsigned long baud) { bsRealSerial().begin(baud); }
+  void begin(unsigned long baud) {
+#if BS_SERIAL_RING
+    bsRealSerial().setTxBufferSize(BACKSEAT_SERIAL_TXBUF);   // only takes effect before begin()
+#endif
+    bsRealSerial().begin(baud);
+  }
   size_t write(uint8_t c) override { return write(&c, 1); }
   size_t write(const uint8_t *b, size_t n) override {
     bsLogTee((const char *)b, n);
+#if BS_SERIAL_NOWAIT
+    if (g_bsSerialNoWait && !bsSerialRoom(n)) { g_bsSerialDropped += n; return n; }
+#endif
     return bsRealSerial().write(b, n);
   }
   void flush() override { bsRealSerial().flush(); }
@@ -277,6 +329,13 @@ static BsSerialTee bsSerialTee;
 #define Serial bsSerialTee
 #endif  // BACKSEAT_LOG_SERIAL
 #endif  // BACKSEAT_LOGS
+
+// the end of setup(): from here on a Serial write never waits for the UART
+static void bsSerialSetupDone() {
+#if BACKSEAT_LOGS && BACKSEAT_LOG_SERIAL && BS_SERIAL_NOWAIT
+  g_bsSerialNoWait = true;
+#endif
+}
 
 // setup(), straight after Serial.begin(): the boot record, then the log capture
 static void bsEarlyBoot() {

@@ -9212,6 +9212,7 @@ attachInterrupt(NOMAD_BOOT_BUTTON_PIN, [](){
   Serial.println("[THUMBS] selftest build: starting a pass at boot");
   nomadThumbsStart(false);
 #endif
+  bsSerialSetupDone();   // Backseat: Serial stops waiting for the UART (BACKSEAT_SERIAL_NONBLOCK)
 }
 // main loop
 
