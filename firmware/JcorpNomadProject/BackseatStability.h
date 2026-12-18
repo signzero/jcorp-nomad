@@ -548,6 +548,9 @@ static String bsHealthJson(bool full) {
     lg["size"] = g_bsLog ? BS_LOG_SIZE : 0;
     lg["written"] = g_bsLogHead;
     lg["dropped"] = g_bsLogDropped;
+#if BACKSEAT_LOG_SERIAL && BS_SERIAL_NOWAIT
+    lg["serialDropped"] = g_bsSerialDropped;   // bytes kept off a busy UART; they are in /logs
+#endif
 #if BACKSEAT_LOG_PREV_KB > 0
     lg["prev"] = g_bsPrevLen;
 #endif

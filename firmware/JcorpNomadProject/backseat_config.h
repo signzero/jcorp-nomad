@@ -329,4 +329,65 @@
 #define NOMAD_BENCH 0
 #endif
 
+// ---- Section 6: runtime memory and CPU ------------------------------------------------
+//
+// Internal RAM and async_tcp time the default build gave away at run time. Each is a -D
+// override and each at its upstream value (what BACKSEAT=0 gives) is upstream's code path.
+
+// 1 = one directory walk where upstream does two or three. SdFat's exists() IS an open
+// (ExFatVolume::exists: "tmp.open(this, path, O_RDONLY)"), and upstream asks exists() to
+// pick the volume and then opens the same path again. With 1, NomadSDFS::fileStat64 and
+// NomadFile64::open open the path once per volume, in the same volume order, and /media
+// asks fileStat64 before exists() instead of after. Card lookups per /media range request
+// (each one re-reads the folders on the way to the file through SdFat's one-sector cache,
+// with sdMutex held, on async_tcp, so every other viewer waits):
+//   film already open: 3 -> 1      first request / second handle: 5 -> 2
+//   a cover or page off the card (sendSdFile + NomadPageBody): 4 -> 2
+// Upstream: 0.
+#ifndef NOMAD_SD_SINGLE_LOOKUP
+#define NOMAD_SD_SINGLE_LOOKUP (BACKSEAT ? 1 : 0)
+#endif
+
+// 1 = the exFAT used-space count waits while a film is being served. SdFat's
+// ExFatPartition::freeClusterCount() reads the whole allocation bitmap a 512-byte sector
+// at a time (one bit per cluster: ceil(clusters / 4096) card reads, 477 for a 256 GB card
+// at exFAT's usual 128 KB clusters, 3,815 if it was formatted with 16 KB ones) and NomadSD
+// holds the volume lock for all of it. StorageMonitor redoes it every 5 minutes, films or
+// no films, and every film's next card read waits on that lock inside async_tcp. With 1
+// the last figure is reused while mediaStreamingActive is set (it clears 15 s after the
+// last film byte), so the storage bar can lag an upload made during a film. FAT32 keeps a
+// running count and is not affected. Upstream: 0.
+#ifndef NOMAD_USED_SCAN_WAITS_FOR_FILMS
+#define NOMAD_USED_SCAN_WAITS_FOR_FILMS (BACKSEAT ? 1 : 0)
+#endif
+
+// 1 = UiTask's 8,192-byte stack comes out of PSRAM instead of internal RAM. Only when
+// there is no screen to drive (NOMAD_USE_LVGL 0): then the task's whole job is the hotspot
+// up/down log line, the chip temperature every 12 s and the client count, none of which
+// touch SPI, DMA or flash. With LVGL in the build it is ignored and the stack stays
+// internal, as upstream has it. Upstream: 0.
+#ifndef BACKSEAT_UITASK_PSRAM
+#define BACKSEAT_UITASK_PSRAM (BACKSEAT ? 1 : 0)
+#endif
+
+// Serial that can't stall a task. The console is UART0 at 115,200 baud = 11,520 bytes/s
+// (86.8 us a byte) with a 128-byte hardware FIFO and, as the core ships it, no software
+// buffer: uart_write_bytes() then holds the caller until everything is in the FIFO, so a
+// 100-byte line behind a full FIFO parks its task for 8.7 ms, and HardwareSerial's lock
+// makes every other task that prints queue behind it. On async_tcp that is all six films.
+// BACKSEAT_SERIAL_TXBUF > 0 gives the UART driver a TX ring of that many bytes (internal
+// RAM, the one thing in this section that costs some) so a write is a memcpy.
+// BACKSEAT_SERIAL_NONBLOCK 1 = once setup() has finished, a write the ring has no room for
+// is left off the UART instead of waiting (counted: "serialDropped" in /health?full=1).
+// Nothing is lost from /logs, which is fed before the UART. During setup() writes still
+// wait, so a boot log on a serial cable is complete. Both need the Serial tee
+// (BACKSEAT_LOGS and BACKSEAT_LOG_SERIAL) and a UART console (not USB CDC on boot).
+// Upstream: 0 and 0.
+#ifndef BACKSEAT_SERIAL_TXBUF
+#define BACKSEAT_SERIAL_TXBUF (BACKSEAT ? 1024 : 0)
+#endif
+#ifndef BACKSEAT_SERIAL_NONBLOCK
+#define BACKSEAT_SERIAL_NONBLOCK (BACKSEAT ? 1 : 0)
+#endif
+
 #endif  // BACKSEAT_CONFIG_H

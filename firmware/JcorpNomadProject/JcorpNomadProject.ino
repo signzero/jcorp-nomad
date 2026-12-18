@@ -2957,7 +2957,18 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
     if (sdMutex) xSemaphoreGive(sdMutex);
   };
 
-  bool fileExists = SD_MMC.exists(filePath);
+  // 64-bit stat: fs::File::size() wraps at 4 GB, which would reject every range past it.
+  uint64_t fileSize = 0;
+  time_t fileMtime = 0;
+#if NOMAD_SD_SINGLE_LOOKUP
+  // Backseat: the stat is itself the lookup, so a file that's there costs one walk of its
+  // folders, not exists() and then the stat. A folder, a missing file or a failed lookup
+  // goes through upstream's checks below unchanged.
+  const bool statFirst = SD_MMC.fileStat64(filePath.c_str(), fileSize, fileMtime);
+#else
+  const bool statFirst = false;
+#endif
+  bool fileExists = statFirst || SD_MMC.exists(filePath);
   if (!fileExists) {
     // exists() also answers false when the lookup couldn't get a DMA bounce buffer,
     // which happens under load. Ask once more before believing it, a failed allocation
@@ -2985,10 +2996,7 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
     return;
   }
 
-  // 64-bit stat: fs::File::size() wraps at 4 GB, which would reject every range past it.
-  uint64_t fileSize = 0;
-  time_t fileMtime = 0;
-  SD_MMC.fileStat64(filePath.c_str(), fileSize, fileMtime);   // 0 for a folder or a missing file
+  if (!statFirst) SD_MMC.fileStat64(filePath.c_str(), fileSize, fileMtime);   // 0 for a folder or a missing file
   const String etag = nomadEtag(fileMtime, fileSize);
 
   if (fileSize == 0) {
@@ -4529,7 +4537,14 @@ bool refreshCachedTotalsFromStat(uint64_t &outStatUsedBytes, uint32_t mutexTimeo
   const unsigned long USED_BYTES_TTL_MS = 5UL * 60UL * 1000UL;
   uint64_t used;
   bool expensive = SD_MMC.isExFat();
-  if (!expensive || !haveUsedBytes || (millis() - lastUsedMs) >= USED_BYTES_TTL_MS) {
+#if NOMAD_USED_SCAN_WAITS_FOR_FILMS
+  // Backseat: not while a film is being served. The walk holds the volume lock the films'
+  // card reads need, so the figure from before is kept until they stop.
+  const bool holdOff = expensive && haveUsedBytes && mediaStreamingActive;
+#else
+  const bool holdOff = false;
+#endif
+  if (!holdOff && (!expensive || !haveUsedBytes || (millis() - lastUsedMs) >= USED_BYTES_TTL_MS)) {
     used = SD_MMC.usedBytes();
     lastUsedBytes = used;
     lastUsedMs = millis();
@@ -9103,7 +9118,7 @@ attachInterrupt(NOMAD_BOOT_BUTTON_PIN, [](){
 #endif
 
     // UI / background task: lower frequency, handles status updates, temp, SDBAR, client count
-    t = xTaskCreatePinnedToCore(+[](void *param){
+    const TaskFunction_t uiTaskFn = +[](void *param){
       (void)param;
       uint32_t lastUpdateTimeLocal = 0;
       uint32_t lastTempReadingLocal = 0;
@@ -9134,7 +9149,15 @@ attachInterrupt(NOMAD_BOOT_BUTTON_PIN, [](){
         vTaskDelay(pdMS_TO_TICKS(200));
       }
       vTaskDelete(NULL);
-    }, "UiTask", 8 * 1024, NULL, 1, NULL, 1); // 6KB hit a stack canary crash at boot
+    };
+#if BACKSEAT_UITASK_PSRAM && !NOMAD_USE_LVGL
+    // Backseat, no screen: nothing left in this task drives SPI, DMA or flash (the lv_*
+    // calls are NomadHeadless.h's empty stand-ins), so its stack can live in PSRAM like the
+    // other background tasks'. It never exits, so nomadTaskExit() doesn't come into it.
+    t = nomadCreateTask(uiTaskFn, "UiTask", 8 * 1024, NULL, 1, NULL, 1);
+#else
+    t = xTaskCreatePinnedToCore(uiTaskFn, "UiTask", 8 * 1024, NULL, 1, NULL, 1); // 6KB hit a stack canary crash at boot
+#endif
     if (t == pdPASS) {
       webLog("[SYSTEM] UI/background task started", "success");
     } else {
@@ -9224,6 +9247,7 @@ attachInterrupt(NOMAD_BOOT_BUTTON_PIN, [](){
   Serial.println("[THUMBS] selftest build: starting a pass at boot");
   nomadThumbsStart(false);
 #endif
+  bsSerialSetupDone();   // Backseat: Serial stops waiting for the UART (BACKSEAT_SERIAL_NONBLOCK)
 }
 // main loop
 
