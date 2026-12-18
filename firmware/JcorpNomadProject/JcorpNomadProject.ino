@@ -61,6 +61,7 @@
 #include "usb_mode.h"
 #include "boot_mode.h" // library for firmware switching
 #include "freertos/idf_additions.h"   // xTaskCreatePinnedToCoreWithCaps / vTaskDeleteWithCaps
+#include "BackseatLog.h"   // Backseat: logs readable over WiFi, boot record. Before anything prints.
 
 
 struct BreakdownStats {
@@ -6236,6 +6237,7 @@ static void nomadFsSelfTest() {
 void setup() {
     Serial.begin(115200);
     delay(100);
+    bsEarlyBoot();         // Backseat: boot record, log capture (BackseatLog.h)
     nomadFirmwareBoot();   // new firmware proving itself, or the result of going back
     nomadSafeBoot();       // count crash restarts, safe mode at three in a row, read the stored crash
     Serial.println("=== Booting Nomad (debug) ===");
