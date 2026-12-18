@@ -15,6 +15,9 @@
 #ifndef NOMAD_BOARD_H
 #define NOMAD_BOARD_H
 
+// Backseat build switches come first so every file sees the same values.
+#include "backseat_config.h"
+
 // sdkconfig.h defines CONFIG_IDF_TARGET_*. Include it here rather than relying on
 // Arduino.h having been pulled in first: several .cpp files include this header first.
 #include "sdkconfig.h"
