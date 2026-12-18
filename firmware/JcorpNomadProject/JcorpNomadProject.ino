@@ -76,6 +76,18 @@ void handleRangeRequest(AsyncWebServerRequest *request);
 #ifndef NOMAD_MEDIA_SNDBUF
 #define NOMAD_MEDIA_SNDBUF 0     // max media socket send buffer in bytes, 0 leaves the core's 5,744
 #endif
+// The send-buffer switches (backseat_config.h, Section 3) as runtime values, so the bench
+// build can change them without a reflash (/bench/stream?cap=N&pool=N).
+static_assert(NOMAD_MEDIA_SNDBUF <= 65534, "NOMAD_MEDIA_SNDBUF: lwIP's send buffer is 16 bits here");
+static volatile uint32_t g_nomadSndCap = NOMAD_MEDIA_SNDBUF;
+static volatile uint32_t g_nomadSndPool = NOMAD_MEDIA_SNDBUF_POOL;
+// Send-buffer bytes granted to open films, out of g_nomadSndPool. Only the network task
+// touches it: granted in the range handler, returned in that reply's onDisconnect.
+static uint32_t g_nomadSndGranted = 0;
+// (a macro, not a function: a function this early in the sketch moves Arduino's generated
+// prototypes above the types they need)
+#define nomadSndGrantReturn(n) do { const uint32_t n_ = (n); \
+  g_nomadSndGranted = g_nomadSndGranted > n_ ? g_nomadSndGranted - n_ : 0; } while (0)
 #if NOMAD_BENCH
 static bool benchApplySndBuf(AsyncWebServerRequest *request);   // NomadBench.h
 static void benchApplyBootRadio();                               // NomadBench.h
@@ -349,8 +361,8 @@ static inline size_t streamDmaFree() {
 // A slot older than MEDIA_SLOT_STALE_MS is reclaimed. That frees the count, not the
 // socket, so the worst case is letting one extra in for a while.
 //
-// 8 matches how many films play cleanly at once (see MAX_CLIENTS).
-static const int MEDIA_SLOTS = 8;
+// 8 matches how many films play cleanly at once (see MAX_CLIENTS). NOMAD_MEDIA_SLOTS.
+static const int MEDIA_SLOTS = NOMAD_MEDIA_SLOTS;
 static const uint32_t MEDIA_SLOT_STALE_MS = 10UL * 60UL * 1000UL;
 static portMUX_TYPE mediaSlotMux = portMUX_INITIALIZER_UNLOCKED;
 static volatile uint32_t mediaSlotStartMs[MEDIA_SLOTS] = {0};
@@ -596,7 +608,36 @@ static bool shouldSkipIndexingPath(const String &path) {
 // Ten is also about where media runs out. Total SD throughput is around 1 MB/s however
 // many readers share it, so about 8 films at 125 KB/s or 10 at 100 KB/s play cleanly.
 // This caps devices, one phone can pull several streams. The bottleneck is the card.
-#define MAX_CLIENTS 10
+// NOMAD_MAX_CLIENTS: 10 upstream, 8 for Backseat (backseat_config.h says why).
+#define MAX_CLIENTS NOMAD_MAX_CLIENTS
+
+// The tuning switches this build runs with (backseat_config.h, Section 3), plus the runtime
+// values the bench build can change, for /api/performance and /bench/stats.
+static String nomadTuningJson() {
+  String j = "{";
+  j += "\"backseat\":" + String((int)BACKSEAT);
+  j += ",\"bench\":" + String((int)NOMAD_BENCH);
+  j += ",\"mediaSndbuf\":" + String((unsigned)g_nomadSndCap);
+  j += ",\"mediaSndbufPool\":" + String((unsigned)g_nomadSndPool);
+  j += ",\"mediaSndbufGranted\":" + String((unsigned)g_nomadSndGranted);
+  j += ",\"sndbufDmaGuard\":" + String((int)NOMAD_SNDBUF_DMA_GUARD);
+  j += ",\"coreSndbuf\":" + String((unsigned)TCP_SND_BUF);
+  j += ",\"tcpMss\":" + String((unsigned)TCP_MSS);
+  j += ",\"alignedReads\":" + String(g_nomadAlignedReads ? "true" : "false");
+  j += ",\"raBytes\":" + String((unsigned)g_nomadRaBytes);
+  j += ",\"raBufferHeld\":" + String(g_nomadRaDma ? "true" : "false");
+  j += ",\"mediaSlots\":" + String((int)MEDIA_SLOTS);
+  j += ",\"maxClients\":" + String((int)MAX_CLIENTS);
+  j += ",\"streamDmaFloor\":" + String((unsigned)STREAM_DMA_FLOOR);
+  j += ",\"apChannel\":" + String((int)NOMAD_AP_CHANNEL);
+  j += ",\"apHt20\":" + String((int)NOMAD_AP_HT20);
+  j += ",\"apPsNone\":" + String((int)NOMAD_AP_PS_NONE);
+  j += ",\"apBeaconTu\":" + String((int)NOMAD_AP_BEACON_TU);
+  j += ",\"apDtim\":" + String((int)NOMAD_AP_DTIM);
+  j += ",\"apTxQdbm\":" + String((int)NOMAD_AP_TX_QDBM);
+  j += "}";
+  return j;
+}
 String encodeIndexName(const String &path);
 
 struct AdminSettings {
@@ -3263,6 +3304,9 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
       bool sdBusy = false;
       const uint64_t fillPos = *streamPos;
       const int64_t fillT0 = esp_timer_get_time();
+      // the read-ahead buffer is taken the first time a film needs it (fills all run on the
+      // network task, so two can't race for it); if it can't be had, the plain path below
+      if (g_nomadAlignedReads && !g_nomadRaDma && !g_nomadRaTried) nomadReadAheadEnsureBuffer();
       if (g_nomadAlignedReads && g_nomadRaDma) {
         // aligned multi-sector reads into the DMA buffer, served from this response's cache
         bytesRead = nomadReadAheadFill(*raCache, file, *streamPos, buffer, toRead, sdMutex, sdBusy);
@@ -3342,10 +3386,14 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
   // position as their progress
   const uint32_t actId = (isMediaStream || download)
       ? nomadActNote(request, filePath, fileSize, endByte, download, streamPos) : 0;
+  // what this reply was granted from the send-buffer budget, handed back when it closes
+  auto sndGrant = std::make_shared<uint32_t>(0);
   {
     const uint32_t token = slot.token;
     const int held = slot.release();   // -1 with no slot, which mediaSlotGive ignores
-    request->onDisconnect([held, token, actId, request, streamId]() {
+    request->onDisconnect([held, token, actId, request, streamId, sndGrant]() {
+      nomadSndGrantReturn(*sndGrant);
+      *sndGrant = 0;
       mediaSlotGive(held, token);
       nomadActGone(actId, request);
       streamReplyDone(streamId);
@@ -3353,14 +3401,34 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
   }
   // A bigger send window makes one viewer a lot faster, but every byte of it is internal
   // DMA memory. Films split about 40 KB evenly (capped at NOMAD_MEDIA_SNDBUF each), and
-  // past that fall back to the core's 5,744 B, so the card reads keep the memory they need
+  // past that fall back to the core's 5,744 B, so the card reads keep the memory they need.
+  // Pool and cap are switches (NOMAD_MEDIA_SNDBUF_POOL, NOMAD_MEDIA_SNDBUF).
 #if NOMAD_BENCH
   if (!benchApplySndBuf(request))
 #endif
   {
-    const int films = inFlightMediaResponses > 0 ? inFlightMediaResponses : 1;
-    uint32_t share = (40u * 1024u) / (uint32_t)films;
-    if (share > NOMAD_MEDIA_SNDBUF) share = NOMAD_MEDIA_SNDBUF;
+    int films = inFlightMediaResponses > 0 ? inFlightMediaResponses : 1;
+#if NOMAD_SNDBUF_DMA_GUARD
+    // A share is set once, when its film starts, and never shrinks. Dividing by the films
+    // open at that moment gave the first few the full cap each and let the total run to
+    // slots x cap. So divide by at least the number of films planned for, and keep a
+    // running total so the windows together never exceed the pool.
+    if (films < NOMAD_SNDBUF_PLAN_FILMS) films = NOMAD_SNDBUF_PLAN_FILMS;
+#endif
+    uint32_t share = g_nomadSndPool / (uint32_t)films;
+    if (share > g_nomadSndCap) share = g_nomadSndCap;
+#if NOMAD_SNDBUF_DMA_GUARD
+    const uint32_t left = g_nomadSndPool > g_nomadSndGranted ? g_nomadSndPool - g_nomadSndGranted : 0;
+    if (share > left) share = left;
+    // whole segments (a part segment left over goes out as a short frame of its own), and
+    // no raise at all while DMA memory is short: the card and the radio link need it more
+    share -= share % TCP_MSS;
+    if (share > 5744 && streamDmaFree() < STREAM_DMA_FLOOR + share) share = 0;
+    // the budget is for films and downloads: a cover or a page asset through this handler
+    // is gone in a moment and keeps the core's window
+    if (!(isMediaStream || download)) share = 0;
+    if (share > 5744) { *sndGrant = share; g_nomadSndGranted += share; }
+#endif
     nomadRaiseSndBuf(request, share > 5744 ? share : 0);
   }
   request->send(response);
@@ -5060,7 +5128,7 @@ void startNetwork() {
     webLogf("info", "Starting WiFi Access Point with SSID: '%s'", settings.wifiSSID.c_str());
     WiFi.onEvent(nomadWiFiEvent);   // the client count comes from here, not from polling
     WiFi.mode(WIFI_AP);
-    WiFi.softAP(settings.wifiSSID.c_str(), settings.wifiPassword.c_str(), 1, 0, MAX_CLIENTS);
+    WiFi.softAP(settings.wifiSSID.c_str(), settings.wifiPassword.c_str(), NOMAD_AP_CHANNEL, 0, MAX_CLIENTS);
     {
       // Read back what the driver actually accepted rather than trusting the request.
       wifi_config_t apConf;
@@ -5076,6 +5144,31 @@ void startNetwork() {
     // neighbours sit, and phones mostly refuse 40 MHz on 2.4 GHz anyway. 20 MHz was faster
     // in testing.
     esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
+#endif
+#if NOMAD_AP_PS_NONE || NOMAD_AP_BEACON_TU || NOMAD_AP_DTIM || NOMAD_AP_TX_QDBM
+    {
+      // Hotspot radio switches (backseat_config.h, Section 3), each an ESP-Hosted RPC to the
+      // C6. Nobody has joined yet, so a config change can't strand a client.
+      String apLog;
+#if NOMAD_AP_PS_NONE
+      apLog += String(" ps=none:") + esp_err_to_name(esp_wifi_set_ps(WIFI_PS_NONE));
+#endif
+#if NOMAD_AP_BEACON_TU || NOMAD_AP_DTIM
+      wifi_config_t apTune = {};
+      esp_err_t apErr = esp_wifi_get_config(WIFI_IF_AP, &apTune);
+      if (apErr == ESP_OK) {
+        if (NOMAD_AP_BEACON_TU) apTune.ap.beacon_interval = NOMAD_AP_BEACON_TU;
+        if (NOMAD_AP_DTIM) apTune.ap.dtim_period = NOMAD_AP_DTIM;
+        apErr = esp_wifi_set_config(WIFI_IF_AP, &apTune);
+      }
+      apLog += String(" beacon/dtim:") + esp_err_to_name(apErr);
+#endif
+#if NOMAD_AP_TX_QDBM
+      apLog += String(" txq:") + esp_err_to_name(esp_wifi_set_max_tx_power((int8_t)NOMAD_AP_TX_QDBM));
+#endif
+      Serial.printf("[AP] tuning:%s\n", apLog.c_str());
+      webLogf("info", "Hotspot tuning:%s", apLog.c_str());
+    }
 #endif
 #if NOMAD_BENCH
     benchApplyBootRadio();               // a radio state stored by /bench/radio?persist=1
@@ -8571,6 +8664,7 @@ server.on("/api/wifi-scan", HTTP_GET, [](AsyncWebServerRequest *request){
     json += "\"mediaInFlight\":" + String((int)inFlightMediaResponses) + ",";
     json += "\"mediaSlots\":" + String((int)MEDIA_SLOTS) + ",";
     json += "\"dmaFloor\":" + String((unsigned)STREAM_DMA_FLOOR) + ",";
+    json += "\"tuning\":" + nomadTuningJson() + ",";   // the switches a measurement ran with
     json += "\"tasks\":{";
     json += "\"indexWorker\":" + String(indexWorkerTaskHandle != nullptr ? "true" : "false") + ",";
     json += "\"storageMonitor\":" + String(storageMonitorTaskHandle != nullptr ? "true" : "false");

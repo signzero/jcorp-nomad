@@ -21,9 +21,141 @@
 // ---- Section 2: media-only interface defaults --------------------------------------
 
 // ---- Section 3: Wi-Fi and SD tuning ------------------------------------------------
+//
+// STARTING values for the ESP32-P4-NANO, not measured ones. Each is a -D override, each
+// with BACKSEAT=0 is exactly what upstream's esp32-p4 branch ships, and the values in use
+// are reported by GET /api/performance ("tuning") so a measurement can be tied to them.
+// firmware/BENCH.md is the test that should replace these guesses with numbers.
+//
+// Facts these lean on, from the 3.3.13 core's esp32p4 sdkconfig (tools/esp32-arduino-libs/
+// esp32p4/sdkconfig) and lwipopts.h:
+//   CONFIG_LWIP_TCP_SND_BUF_DEFAULT=65534, CONFIG_LWIP_TCP_MSS=1436, no window scaling
+//     (tcpwnd_size_t is 16 bits, so a send buffer can't exceed 65,535), TCP_SND_QUEUELEN
+//     derived from the 64 KB buffer = 183 segments (the S3's 16-segment ~23 KB ceiling
+//     doesn't exist here: the P4 caps at 65,534 per connection).
+//   CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP is not set: every queued TCP byte is internal RAM,
+//     and ESP-Hosted copies each frame into a DMA buffer for the SDIO link. Running out of
+//     that panics transport_drv_ap_tx (see STREAM_DMA_FLOOR in the .ino).
+//   CONFIG_LWIP_DHCPS_MAX_STATION_NUM=8 (the DHCP server runs on the P4, not the C6),
+//   CONFIG_LWIP_MAX_ACTIVE_TCP=16, CONFIG_LWIP_MAX_SOCKETS=16.
+
+// Per-film cap on the TCP send buffer (bytes). Upstream P4: 0 = the core's 5,744 B, which
+// at a phone's ~100 ms dozing round trip holds a film to ~57 KB/s. 22,976 is upstream Mk5's
+// measured S3 value (16 whole 1,436 B segments). Must stay <= 65,534 (checked at compile).
+#ifndef NOMAD_MEDIA_SNDBUF
+#define NOMAD_MEDIA_SNDBUF (BACKSEAT ? 22976 : 0)
+#endif
+
+// Shared send budget split evenly across the films in flight (bytes, internal RAM). This is
+// the guard that keeps N players from emptying DMA-capable memory; only its size is a switch.
+// Upstream: 40 KB, sized for the S3 (6 films get 6.8 KB each, barely above the core's 5,744).
+// Backseat: 6 films x 8 segments (11,488 B) = 68,928. With NOMAD_SNDBUF_DMA_GUARD the
+// pool is a real budget: a running total of what open films hold, never exceeded, so the
+// worst case is the pool plus the core's 5,744 B for each film beyond it.
+// Raise it only with /bench/stream?pool=N and a watch on dmaFree.
+#ifndef NOMAD_MEDIA_SNDBUF_POOL
+#define NOMAD_MEDIA_SNDBUF_POOL (BACKSEAT ? 68928 : 40960)
+#endif
+
+// With the guard on, a film's share is the pool divided by at least this many films, so
+// the first viewers don't take the whole pool before the others start (a share is set once
+// and never shrinks). 6 = every one of six films gets 11,488 B. 1 = first come, first served
+// up to NOMAD_MEDIA_SNDBUF each.
+#ifndef NOMAD_SNDBUF_PLAN_FILMS
+#define NOMAD_SNDBUF_PLAN_FILMS 6
+#endif
+
+// 1 = round each share down to whole segments, and skip the raise (the film gets the core's
+// 5,744 B) when DMA-capable free memory is under STREAM_DMA_FLOOR + the share. An extra
+// guard on top of the admission floors, so a larger pool can't push the ESP-Hosted link
+// into its panic. Upstream: 0 (no such check).
+#ifndef NOMAD_SNDBUF_DMA_GUARD
+#define NOMAD_SNDBUF_DMA_GUARD (BACKSEAT ? 1 : 0)
+#endif
+
+// Aligned card reads (NomadReadAhead.h): whole-sector reads into one internal DMA buffer,
+// copied into a per-response PSRAM cache, instead of SdFat reading straight into the
+// (PSRAM, unaligned) fill buffer and sdmmc bouncing one sector per command. Upstream P4:
+// off (turned on only by /bench/stream). Mk5 (S3) turned it on by default after measuring
+// 12.3 s -> 1.4 s of card time per 30 s with eight downloads. Backseat: on. The DMA buffer
+// is taken at the first film, not at boot; if it can't be had the plain path is used.
+#ifndef NOMAD_ALIGNED_READS
+#define NOMAD_ALIGNED_READS (BACKSEAT ? 1 : 0)
+#endif
+
+// Bytes per aligned card read: the shared internal DMA buffer and each response's PSRAM
+// cache. Multiple of 512. Upstream P4: 16,384. Mk5: 8,192 (no slower than 16 KB on the S3
+// and 8 KB less internal RAM). Worth trying 16384/32768 on the P4 with /bench/sd, since
+// six streams need ~6x the card reads of one; /bench/stream?chunk=N can only go lower.
+#ifndef NOMAD_RA_BYTES
+#define NOMAD_RA_BYTES (BACKSEAT ? 8192 : 16384)
+#endif
+
+// Live media responses admitted at once (see MEDIA_SLOTS in the .ino); a 7th+ request gets
+// 503 + Retry-After: 1. 8 = six films plus two for seeks and players that briefly open a
+// second range request (e.g. for the moov atom). Upstream: 8.
+#ifndef NOMAD_MEDIA_SLOTS
+#define NOMAD_MEDIA_SLOTS 8
+#endif
+
+// Hotspot max_connection. Upstream P4: 10 (the driver's ceiling). Backseat: 8, because the
+// DHCP server on the P4 tracks 8 stations (CONFIG_LWIP_DHCPS_MAX_STATION_NUM) and a 9th
+// pushes out an existing lease (Mk5 moved to 8 for the same reason). Six passengers + two.
+#ifndef NOMAD_MAX_CLIENTS
+#define NOMAD_MAX_CLIENTS (BACKSEAT ? 8 : 10)
+#endif
+
+// Hotspot channel, 1-13. Upstream: 1. Kept at 1; use /bench/air to pick a quieter one.
+#ifndef NOMAD_AP_CHANNEL
+#define NOMAD_AP_CHANNEL 1
+#endif
+
+// 1 = hotspot on 20 MHz. Upstream: 0 (40 MHz, the softAP default) although its own comment
+// says 20 MHz was faster in testing and most phones won't use 40 MHz on 2.4 GHz.
+// Backseat: 1. Goes through ESP-Hosted (rpc_wifi_set_bandwidth).
+#ifndef NOMAD_AP_HT20
+#define NOMAD_AP_HT20 (BACKSEAT ? 1 : 0)
+#endif
+
+// The rest are applied right after the hotspot starts, before anyone joins. Each goes over
+// ESP-Hosted RPC to the C6 (esp_wifi_set_ps / set_config / set_max_tx_power are in the
+// core's rpc_wrap.h). The result is logged; an error leaves the C6 default in place.
+
+// 1 = esp_wifi_set_ps(WIFI_PS_NONE) on the C6. Modem sleep is a station feature and the AP
+// shouldn't doze, but the C6 firmware's default isn't visible from here, so say it.
+// Upstream: 0 (not called in hotspot mode).
+#ifndef NOMAD_AP_PS_NONE
+#define NOMAD_AP_PS_NONE (BACKSEAT ? 1 : 0)
+#endif
+
+// Beacon interval in TU (1 TU = 1.024 ms), 0 = leave the core's 100. esp_wifi_types_generic.h
+// allows 100-60000 in multiples of 100, so 100 is already the shortest: a dozing phone
+// can't be woken more often this way. Exposed for completeness. Upstream: 0.
+#ifndef NOMAD_AP_BEACON_TU
+#define NOMAD_AP_BEACON_TU 0
+#endif
+
+// DTIM period in beacons (1-10), 0 = leave the default of 1, already the minimum. Only
+// broadcast/multicast to dozing clients (SSDP/mDNS) waits for it. Upstream: 0.
+#ifndef NOMAD_AP_DTIM
+#define NOMAD_AP_DTIM 0
+#endif
+
+// Max TX power in quarter-dBm (esp_wifi_set_max_tx_power, 8..84 = 2..20 dBm, stepped), 0 = leave the
+// default (the max). A car cabin is ~2 m; lower power may help the C6 stay cool. Upstream: 0.
+#ifndef NOMAD_AP_TX_QDBM
+#define NOMAD_AP_TX_QDBM 0
+#endif
 
 // ---- Section 4: stability ----------------------------------------------------------
 
 // ---- Section 5: bench build ---------------------------------------------------------
+//
+// -DNOMAD_BENCH=1 adds the /bench/* measurement endpoints (NomadBench.h, test plan in
+// firmware/BENCH.md). Never in a shipped build: they're unauthenticated and change the
+// radio. Defaults to 0 here so every file agrees (the .ino keeps its own fallback).
+#ifndef NOMAD_BENCH
+#define NOMAD_BENCH 0
+#endif
 
 #endif  // BACKSEAT_CONFIG_H
