@@ -49,11 +49,20 @@
 // Shared send budget split evenly across the films in flight (bytes, internal RAM). This is
 // the guard that keeps N players from emptying DMA-capable memory; only its size is a switch.
 // Upstream: 40 KB, sized for the S3 (6 films get 6.8 KB each, barely above the core's 5,744).
-// Backseat: 6 films x 8 segments (11,488 B) = 68,928, so 6 viewers each keep a usable
-// window and 1-3 viewers get the full NOMAD_MEDIA_SNDBUF. It's +28 KB of internal RAM at
-// worst over upstream. Raise it only with /bench/stream?pool=N and a watch on dmaFree.
+// Backseat: 6 films x 8 segments (11,488 B) = 68,928. With NOMAD_SNDBUF_DMA_GUARD the
+// pool is a real budget: a running total of what open films hold, never exceeded, so the
+// worst case is the pool plus the core's 5,744 B for each film beyond it.
+// Raise it only with /bench/stream?pool=N and a watch on dmaFree.
 #ifndef NOMAD_MEDIA_SNDBUF_POOL
 #define NOMAD_MEDIA_SNDBUF_POOL (BACKSEAT ? 68928 : 40960)
+#endif
+
+// With the guard on, a film's share is the pool divided by at least this many films, so
+// the first viewers don't take the whole pool before the others start (a share is set once
+// and never shrinks). 6 = every one of six films gets 11,488 B. 1 = first come, first served
+// up to NOMAD_MEDIA_SNDBUF each.
+#ifndef NOMAD_SNDBUF_PLAN_FILMS
+#define NOMAD_SNDBUF_PLAN_FILMS 6
 #endif
 
 // 1 = round each share down to whole segments, and skip the raise (the film gets the core's
