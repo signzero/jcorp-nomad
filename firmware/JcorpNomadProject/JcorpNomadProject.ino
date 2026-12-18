@@ -2943,7 +2943,18 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
     if (sdMutex) xSemaphoreGive(sdMutex);
   };
 
-  bool fileExists = SD_MMC.exists(filePath);
+  // 64-bit stat: fs::File::size() wraps at 4 GB, which would reject every range past it.
+  uint64_t fileSize = 0;
+  time_t fileMtime = 0;
+#if NOMAD_SD_SINGLE_LOOKUP
+  // Backseat: the stat is itself the lookup, so a file that's there costs one walk of its
+  // folders, not exists() and then the stat. A folder, a missing file or a failed lookup
+  // goes through upstream's checks below unchanged.
+  const bool statFirst = SD_MMC.fileStat64(filePath.c_str(), fileSize, fileMtime);
+#else
+  const bool statFirst = false;
+#endif
+  bool fileExists = statFirst || SD_MMC.exists(filePath);
   if (!fileExists) {
     // exists() also answers false when the lookup couldn't get a DMA bounce buffer,
     // which happens under load. Ask once more before believing it, a failed allocation
@@ -2971,10 +2982,7 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
     return;
   }
 
-  // 64-bit stat: fs::File::size() wraps at 4 GB, which would reject every range past it.
-  uint64_t fileSize = 0;
-  time_t fileMtime = 0;
-  SD_MMC.fileStat64(filePath.c_str(), fileSize, fileMtime);   // 0 for a folder or a missing file
+  if (!statFirst) SD_MMC.fileStat64(filePath.c_str(), fileSize, fileMtime);   // 0 for a folder or a missing file
   const String etag = nomadEtag(fileMtime, fileSize);
 
   if (fileSize == 0) {

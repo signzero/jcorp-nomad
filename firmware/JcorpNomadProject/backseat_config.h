@@ -320,4 +320,23 @@
 #define NOMAD_BENCH 0
 #endif
 
+// ---- Section 6: runtime memory and CPU ------------------------------------------------
+//
+// Internal RAM and async_tcp time the default build gave away at run time. Each is a -D
+// override and each at its upstream value (what BACKSEAT=0 gives) is upstream's code path.
+
+// 1 = one directory walk where upstream does two or three. SdFat's exists() IS an open
+// (ExFatVolume::exists: "tmp.open(this, path, O_RDONLY)"), and upstream asks exists() to
+// pick the volume and then opens the same path again. With 1, NomadSDFS::fileStat64 and
+// NomadFile64::open open the path once per volume, in the same volume order, and /media
+// asks fileStat64 before exists() instead of after. Card lookups per /media range request
+// (each one re-reads the folders on the way to the file through SdFat's one-sector cache,
+// with sdMutex held, on async_tcp, so every other viewer waits):
+//   film already open: 3 -> 1      first request / second handle: 5 -> 2
+//   a cover or page off the card (sendSdFile + NomadPageBody): 4 -> 2
+// Upstream: 0.
+#ifndef NOMAD_SD_SINGLE_LOOKUP
+#define NOMAD_SD_SINGLE_LOOKUP (BACKSEAT ? 1 : 0)
+#endif
+
 #endif  // BACKSEAT_CONFIG_H

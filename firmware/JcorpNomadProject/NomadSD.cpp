@@ -456,6 +456,22 @@ NomadFile64 &NomadFile64::operator=(NomadFile64 &&other) noexcept {
 bool NomadFile64::open(const char *path) {
   if (!_h) return false;
   String p = normalizePath(path);
+#if NOMAD_SD_SINGLE_LOOKUP
+  // resolveVolume() is exists() on each volume in turn, and SdFat's exists() is an open:
+  // open the path here instead, same order, and the first volume that has it wins
+  if (p != "/") {
+    for (int i = 0; i < NOMAD_VOL_COUNT; ++i) {
+      if (!V(i).mounted) continue;
+      VolLock lk(V(i));
+      if (!V(i).mounted) continue;   // gone while we waited for it
+      if (!h2f(_h)->open(&V(i).vol, p.c_str(), O_RDONLY)) continue;
+      _vol = i;
+      _gen = V(i).gen;
+      return true;
+    }
+    return false;
+  }
+#endif
   int v = resolveVolume(p);
   if (v == NOMAD_VOL_NONE) return false;
   VolLock lk(V(v));
@@ -966,6 +982,25 @@ uint64_t NomadSDFS::fileSize64(const char *path) {
 
 bool NomadSDFS::fileStat64(const char *path, uint64_t &size, time_t &mtime) {
   const String p = normalizePath(path);
+#if NOMAD_SD_SINGLE_LOOKUP
+  // one open per volume instead of exists() and then open (see NomadFile64::open)
+  if (p != "/") {
+    for (int i = 0; i < NOMAD_VOL_COUNT; ++i) {
+      if (!V(i).mounted) continue;
+      VolLock lk(V(i));
+      if (!V(i).mounted) continue;   // gone while we waited for it
+      FsFile f;
+      if (!f.open(&V(i).vol, p.c_str(), O_RDONLY)) continue;
+      const bool file = !f.isDir();
+      uint16_t d = 0, t = 0;
+      size = file ? f.fileSize() : 0;
+      mtime = (file && f.getModifyDateTime(&d, &t)) ? fatToUnixTime(d, t) : 0;
+      f.close();
+      return file;
+    }
+    return false;
+  }
+#endif
   const int v = resolveVolume(p);
   if (v == NOMAD_VOL_NONE) return false;
   VolLock lk(V(v));
