@@ -418,32 +418,36 @@ static String g_benchAirResult = "{\"state\":\"idle\"}";
 // ignores contention, SIFS and the ACK, so it's a lower bound.
 static uint32_t benchAirUs(const wifi_pkt_rx_ctrl_t &rx) {
   const uint32_t bits = (uint32_t)rx.sig_len * 8;
-  if (rx.sig_mode == 0) {
-    float mbps; uint32_t pre;
-    switch (rx.rate) {
-      case 0x00: mbps = 1;    pre = 192; break;
-      case 0x01: mbps = 2;    pre = 192; break;
-      case 0x02: mbps = 5.5f; pre = 192; break;
-      case 0x03: mbps = 11;   pre = 192; break;
-      case 0x05: mbps = 2;    pre = 96;  break;
-      case 0x06: mbps = 5.5f; pre = 96;  break;
-      case 0x07: mbps = 11;   pre = 96;  break;
-      case 0x08: mbps = 48;   pre = 20;  break;
-      case 0x09: mbps = 24;   pre = 20;  break;
-      case 0x0A: mbps = 12;   pre = 20;  break;
-      case 0x0B: mbps = 6;    pre = 20;  break;
-      case 0x0C: mbps = 54;   pre = 20;  break;
-      case 0x0D: mbps = 36;   pre = 20;  break;
-      case 0x0E: mbps = 18;   pre = 20;  break;
-      default:   mbps = 9;    pre = 20;  break;
-    }
+  static const float ht20[8] = {6.5f, 13, 19.5f, 26, 39, 52, 58.5f, 65};
+#if CONFIG_SLAVE_SOC_WIFI_HE_SUPPORT || SOC_WIFI_HE_SUPPORT
+  // The P4 gets the C6's Wi-Fi 6 rx_ctrl through esp_wifi_remote: no sig_mode/mcs/cwb/sgi
+  // fields, a cur_bb_format instead, and HT-SIG/HE-SIG-A in he_siga1. Bit positions are
+  // the 802.11 ones (HT-SIG1: MCS 0-6, CBW 7; HE-SU SIG-A1: MCS 3-6); untested on air.
+  if (rx.cur_bb_format == RX_BB_FORMAT_11B || rx.cur_bb_format == RX_BB_FORMAT_11G) {
+    uint32_t pre;
+    const float mbps = benchLegacyRate(rx.rate, pre);
     return pre + (uint32_t)(bits / mbps);
   }
-  static const float ht20[8] = {6.5f, 13, 19.5f, 26, 39, 52, 58.5f, 65};
+  if (rx.cur_bb_format == RX_BB_FORMAT_HT) {
+    const uint32_t sig = rx.he_siga1;
+    float mbps = ht20[sig & 7] * (float)(((sig & 0x7F) >> 3) + 1);
+    if (sig & 0x80) mbps *= 2.077f;
+    return 36 + (uint32_t)(bits / mbps);
+  }
+  static const float he20[12] = {8.6f, 17.2f, 25.8f, 34.4f, 51.6f, 68.8f, 77.4f, 86, 103.2f, 114.7f, 129, 143.4f};
+  const uint32_t mcs = (rx.he_siga1 >> 3) & 0xF;
+  return 40 + (uint32_t)(bits / he20[mcs < 12 ? mcs : 11]);
+#else
+  if (rx.sig_mode == 0) {
+    uint32_t pre;
+    const float mbps = benchLegacyRate(rx.rate, pre);
+    return pre + (uint32_t)(bits / mbps);
+  }
   float mbps = ht20[rx.mcs & 7] * (float)((rx.mcs >> 3) + 1);
   if (rx.cwb) mbps *= 2.077f;
   if (rx.sgi) mbps *= 1.111f;
   return 36 + (uint32_t)(bits / mbps);
+#endif
 }
 
 static void benchAirCb(void *buf, wifi_promiscuous_pkt_type_t type) {
