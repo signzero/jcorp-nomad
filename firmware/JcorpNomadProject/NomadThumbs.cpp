@@ -40,7 +40,7 @@ static bool isJpegPath(const String &p) {
 }
 
 bool nomadThumbsSupported() {
-#if NOMAD_HAS_THUMBNAILER
+#if NOMAD_HAS_THUMBNAILER && NOMAD_FEAT_THUMBS
   return true;
 #else
   return false;
@@ -48,7 +48,7 @@ bool nomadThumbsSupported() {
 }
 
 String nomadThumbPathFor(const String &srcPath) {
-#if !NOMAD_HAS_THUMBNAILER
+#if !(NOMAD_HAS_THUMBNAILER && NOMAD_FEAT_THUMBS)
   (void)srcPath;
   return String();
 #else
@@ -64,7 +64,7 @@ String nomadThumbPathFor(const String &srcPath) {
 #endif
 }
 
-#if !NOMAD_HAS_THUMBNAILER
+#if !(NOMAD_HAS_THUMBNAILER && NOMAD_FEAT_THUMBS)
 
 String nomadThumbLookup(const String &) { return String(); }
 bool nomadThumbsStart(bool) { return false; }

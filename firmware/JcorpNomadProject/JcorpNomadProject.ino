@@ -1682,6 +1682,12 @@ volatile uint32_t g_ulOffMask = 0, g_dlOffMask = 0;
 volatile uint32_t g_hiddenMask = 0;
 static const char *const kMenuPageNames[] = { "Movies", "Shows", "Music", "Books", "Gallery", "Files", "Games",
                                               "Maps", "Archive", "Translate", "Cookbook", "Workshop", "Chat" };
+// Backseat: the pages compiled out (backseat_config.h Section 1), as kMenuPages bits.
+static const uint32_t kFeatOffMask =
+    (NOMAD_FEAT_MUSIC ? 0 : 1u << 2) | (NOMAD_FEAT_BOOKS ? 0 : 1u << 3) | (NOMAD_FEAT_GALLERY ? 0 : 1u << 4) |
+    (NOMAD_FEAT_FILES ? 0 : 1u << 5) | (NOMAD_FEAT_GAMES ? 0 : 1u << 6) | (NOMAD_FEAT_MAPS ? 0 : 1u << 7) |
+    (NOMAD_FEAT_ARCHIVE ? 0 : 1u << 8) | (NOMAD_FEAT_TRANSLATE ? 0 : 1u << 9) |
+    (NOMAD_FEAT_COOKBOOK ? 0 : 1u << 10) | (NOMAD_FEAT_WORKSHOP ? 0 : 1u << 11) | (NOMAD_FEAT_CHAT ? 0 : 1u << 12);
 static uint32_t pageBit(const char *key) {
   for (size_t i = 0; i < sizeof(kMenuPages) / sizeof(kMenuPages[0]); ++i) if (!strcasecmp(key, kMenuPages[i])) return 1u << i;
   return 0;
@@ -1697,7 +1703,7 @@ static uint32_t pageBitForPath(const String &path) {
   strcpy(key, first.c_str());
   return pageBit(key);
 }
-bool guestWritesOffFor(const String &path) { return g_guestWritesOff || (g_ulOffMask & pageBitForPath(path)); }
+bool guestWritesOffFor(const String &path) { return g_guestWritesOff || ((g_ulOffMask | kFeatOffMask) & pageBitForPath(path)); }
 bool downloadsOffFor(const String &path) { return g_downloadsOff || (g_dlOffMask & pageBitForPath(path)); }
 void refreshUiFlags(const String &json) {
   JsonDocument doc;
@@ -1753,6 +1759,60 @@ static void sendPageOff(AsyncWebServerRequest *request, int idx) {
   AsyncWebServerResponse *r = request->beginResponse(403, "text/html", html);
   r->addHeader("Cache-Control", "no-store");
   request->send(r);
+}
+
+// Backseat: is this URL (or a path parameter) part of a feature compiled out? Its pages,
+// its folder on the card and its API answer 404, so nothing reaches it by address.
+static bool nomadFeatureOffPath(const String &url) {
+  if (url.length() < 2) return false;
+  String f = url;
+  f.toLowerCase();
+  if (kFeatOffMask) {
+    if (kFeatOffMask & pageBitForPath(f)) return true;           // /Games/..., /gallery, /chat
+    const int page = pageIndexForFile(f);                        // games.html, songs.html, ...
+    if (page >= 0 && (kFeatOffMask & (1u << page))) return true;
+  }
+  struct OffPrefix { bool off; const char *prefix; };
+  static const OffPrefix kOff[] = {
+    { !NOMAD_FEAT_BOOKS, "/epub" }, { !NOMAD_FEAT_BOOKS, "/pdf" }, { !NOMAD_FEAT_BOOKS, "/comic" },
+    { !NOMAD_FEAT_BOOKS, "/opds/" },
+    { !NOMAD_FEAT_GAMES, "/emulatorjs/" }, { !NOMAD_FEAT_GAMES, "/api/games-list" }, { !NOMAD_FEAT_GAMES, "/api/mp/" },
+    { !NOMAD_FEAT_MAPS, "/maps-basic" }, { !NOMAD_FEAT_MAPS, "/api/maps-list" },
+    { !NOMAD_FEAT_ARCHIVE, "/zimview/" }, { !NOMAD_FEAT_ARCHIVE, "/zim-sw.js" },
+    { !NOMAD_FEAT_ARCHIVE, "/api/archive-list" }, { !NOMAD_FEAT_ARCHIVE, "/api/zimserve" },
+    { !NOMAD_FEAT_CHAT, "/api/chat" },
+    { !NOMAD_FEAT_PARTY, "/api/party/" }, { !NOMAD_FEAT_PARTY, "/watch.html" },
+    { !NOMAD_FEAT_PARTY, "/games/watch together" },
+    { !NOMAD_FEAT_NET_UPDATE, "/api/update/" }, { !NOMAD_FEAT_NET_UPDATE, "/api/firmware/pull" },
+  };
+  for (const OffPrefix &o : kOff) if (o.off && f.startsWith(o.prefix)) return true;
+  return false;
+}
+
+// Middleware: runs for every request, before routes and the catch-all (which would
+// otherwise answer an unregistered API with the portal page). Only installed when
+// something is compiled out.
+static void nomadFeatureOffMiddleware(AsyncWebServerRequest *request, ArMiddlewareNext next) {
+  bool off = nomadFeatureOffPath(request->url());
+  for (size_t i = 0, n = request->params(); !off && i < n; ++i) {
+    const AsyncWebParameter *p = request->getParam(i);
+    if (p && !p->isFile() && nomadIsPathParam(p->name())) off = nomadFeatureOffPath(p->value());
+  }
+  if (off) { request->send(404, "text/plain", "Not found"); return; }
+  next();
+}
+
+// The menu keys compiled out, for GET /api/ui-config ("featuresOff"). "party" isn't a
+// menu page: it hides the Watch together buttons.
+static String nomadFeaturesOffJson() {
+  String j = "[";
+  for (size_t i = 0; i < sizeof(kMenuPages) / sizeof(kMenuPages[0]); ++i) {
+    if (!(kFeatOffMask & (1u << i))) continue;
+    if (j.length() > 1) j += ",";
+    j += String("\"") + kMenuPages[i] + "\"";
+  }
+  if (!NOMAD_FEAT_PARTY) j += j.length() > 1 ? ",\"party\"" : "\"party\"";
+  return j + "]";
 }
 
 void loadUiConfigFromSD() {
@@ -3767,15 +3827,18 @@ static SemaphoreHandle_t g_menuLock = nullptr;
 // Work the answer out again. Runs from loop() every 30 s, so a phone asking gets the kept
 // one (a fresh look can take over a second, depending on what else the card is doing).
 static bool menuFeaturesRefresh(uint32_t waitMs) {
-  if (sdMutex && xSemaphoreTake(sdMutex, pdMS_TO_TICKS(waitMs)) != pdTRUE) return false;
+  // Backseat: a tile compiled out is false without a look at the card, and with all six
+  // out the card isn't touched at all
+  const bool look = NOMAD_FEAT_ARCHIVE || NOMAD_FEAT_MAPS || NOMAD_FEAT_TRANSLATE || NOMAD_FEAT_COOKBOOK || NOMAD_FEAT_WORKSHOP;
+  if (look && sdMutex && xSemaphoreTake(sdMutex, pdMS_TO_TICKS(waitMs)) != pdTRUE) return false;
   // Games shows whenever this firmware answers: Play Together works with no ROMs
-  const String j = String("{\"archive\":") + (menuDirHas("/Archive", MENU_ZIM) ? "true" : "false") +
-                   ",\"games\":true" +
-                   ",\"maps\":" + (menuDirHas("/Maps", MENU_MAP) ? "true" : "false") +
-                   ",\"translate\":" + (menuTranslatePacks() ? "true" : "false") +
-                   ",\"cookbook\":" + (menuDirHas("/Cookbook", MENU_ANY) ? "true" : "false") +
-                   ",\"workshop\":" + (menuDirHas("/Workshop", MENU_ANY) ? "true" : "false") + "}";
-  if (sdMutex) xSemaphoreGive(sdMutex);
+  const String j = String("{\"archive\":") + (NOMAD_FEAT_ARCHIVE && menuDirHas("/Archive", MENU_ZIM) ? "true" : "false") +
+                   ",\"games\":" + (NOMAD_FEAT_GAMES ? "true" : "false") +
+                   ",\"maps\":" + (NOMAD_FEAT_MAPS && menuDirHas("/Maps", MENU_MAP) ? "true" : "false") +
+                   ",\"translate\":" + (NOMAD_FEAT_TRANSLATE && menuTranslatePacks() ? "true" : "false") +
+                   ",\"cookbook\":" + (NOMAD_FEAT_COOKBOOK && menuDirHas("/Cookbook", MENU_ANY) ? "true" : "false") +
+                   ",\"workshop\":" + (NOMAD_FEAT_WORKSHOP && menuDirHas("/Workshop", MENU_ANY) ? "true" : "false") + "}";
+  if (look && sdMutex) xSemaphoreGive(sdMutex);
   xSemaphoreTake(g_menuLock, portMAX_DELAY);
   g_menuJson = j;
   g_menuAt = millis();
@@ -5095,9 +5158,11 @@ void startNetwork() {
 
   // DLNA discovery. The HTTP routes are registered with the rest of the server, this
   // binds the SSDP multicast listener on whichever netif just came up.
+#if NOMAD_FEAT_DLNA
   dlnaSetEnabled(settings.dlnaEnabled && !g_safeMode);   // safe mode: TV support waits for a normal start
   dlnaRestart();
   webLogf("info", "DLNA TV support %s", settings.dlnaEnabled && !g_safeMode ? "enabled" : "disabled");
+#endif
 
   // hand the boot screen back to the rest of setup()
   lv_textarea_set_text(ui_MediaGen, "Booting...");
@@ -5182,6 +5247,8 @@ void triggerIndexingIfNeeded(const String& filePath) {
 
 void indexWorkerTask(void *param) {
   const char *buckets[] = { "/Shows", "/Music", "/Movies", "/Books", "/Gallery", "/Files", "/Games", "/Cookbook", "/Workshop", "/", NULL };
+  // Backseat: a bucket whose feature is compiled out isn't indexed (backseat_config.h)
+  { int w = 0; for (int r = 0; buckets[r]; ++r) if (!nomadFeatureOffPath(buckets[r])) buckets[w++] = buckets[r]; buckets[w] = NULL; }
 
   bool queuedIndexingMsgActive = false;
   unsigned long lastQueuedLvglMsg = 0;
@@ -6268,7 +6335,7 @@ void setup() {
 
     if (get_boot_mode() == USB_MODE) {
       clear_boot_mode();    // next boot will go back to MEDIA
-#if NOMAD_HAS_USB_MSC_DEV
+#if NOMAD_HAS_USB_MSC_DEV && NOMAD_FEAT_USB_MSC_DEV
       // disk first, display second: the host starts mounting the moment the
       // MSC LUN is ready, so every millisecond before usb_setup() is wait time
 #if NOMAD_HAS_NATIVE_BT
@@ -6428,6 +6495,7 @@ nomadFsSelfTest();   // test builds only, see the function
     }
 
     if (!g_fsJobMutex) g_fsJobMutex = xSemaphoreCreateMutex();
+#if NOMAD_FEAT_GAMES
     if (!gameMutex) {
       gameMutex = xSemaphoreCreateMutex();
       if (!gameMutex) {
@@ -6436,6 +6504,7 @@ nomadFsSelfTest();   // test builds only, see the function
         Serial.println("[MP] gameMutex created");
       }
     }
+#endif
 
     // config writer: keeps settings and admin config writes off async_tcp
     if (!uiCfgMutex) uiCfgMutex = xSemaphoreCreateMutex();
@@ -6630,8 +6699,10 @@ nomadFsSelfTest();   // test builds only, see the function
     delay(2000);
     // Captive DNS already started by startNetwork() (hotspot only, never on a home network)
     //OPDS Endpoint (still needs fixing)
+#if NOMAD_FEAT_BOOKS
     server.on("/opds/root.xml", HTTP_GET, handleOPDSRoot);
     server.on("/opds/books.xml", HTTP_GET, handleOPDSBooks);
+#endif
     //.m3u playlist endpoint NEEDS UPDATE, very outdated
     server.on("/playlist.m3u", HTTP_GET, [](AsyncWebServerRequest *request){
         // walks three buckets, so it needs the SD lock like every other reader
@@ -6717,7 +6788,9 @@ nomadFsSelfTest();   // test builds only, see the function
 
     // DLNA/UPnP MediaServer lives in NomadDLNA.cpp: SSDP discovery, device description
     // and ContentDirectory Browse fed by the NDJSON indexes.
+#if NOMAD_FEAT_DLNA
     dlnaRegisterRoutes(server);
+#endif
 
     // Set LED mode: solid (0), rainbow (1), etc.
     server.on("/led/onoff", HTTP_POST, [](AsyncWebServerRequest *request){},
@@ -6857,15 +6930,24 @@ nomadFsSelfTest();   // test builds only, see the function
 
 
     // Advanced-content manifest (ZIMs today; ROMs/map tiles later (hopes and prayers)).
+#if NOMAD_FEAT_ARCHIVE
     server.on("/api/archive-list", HTTP_GET, handleArchiveList);
+#endif
+#if NOMAD_FEAT_GAMES
     server.on("/api/games-list", HTTP_GET, handleGamesList);
+#endif
+#if NOMAD_FEAT_MAPS
     server.on("/api/maps-list", HTTP_GET, handleMapsList);
+#endif
 
+#if NOMAD_FEAT_GAMES
     // Multiplayer (HTTP polling, see the MpRoom store + handlers above for the design notes).
     server.on("/api/mp/create", HTTP_POST, [](AsyncWebServerRequest *request){}, NULL, handleMpCreate);
     server.on("/api/mp/join", HTTP_POST, [](AsyncWebServerRequest *request){}, NULL, handleMpJoin);
     server.on("/api/mp/move", HTTP_POST, [](AsyncWebServerRequest *request){}, NULL, handleMpMove);
     server.on("/api/mp/state", HTTP_GET, handleMpState);
+#endif
+#if NOMAD_FEAT_ARCHIVE
     server.on("/Archive", HTTP_OPTIONS, [](AsyncWebServerRequest *request){
         AsyncWebServerResponse *response = request->beginResponse(204, "text/plain", "");
         response->addHeader("Access-Control-Allow-Origin", "*");
@@ -6874,6 +6956,7 @@ nomadFsSelfTest();   // test builds only, see the function
         response->addHeader("Access-Control-Max-Age", "86400"); // optional: cache preflight for 1 day
         request->send(response);
     });
+#endif
    // Serve /assets/* with correct MIME types & headers
     server.on("/assets/*", HTTP_GET, [](AsyncWebServerRequest *request){
       String url = request->url(); // e.g. "/assets/foliate/vendor/pdf.mjs"
@@ -6969,6 +7052,7 @@ nomadFsSelfTest();   // test builds only, see the function
       for (const auto &route : kPageRoutes) {
         String filePath = String(route.file);
         String aliasPath = String("/") + route.alias;
+        if (nomadFeatureOffPath(aliasPath) || nomadFeatureOffPath(filePath)) continue;   // Backseat: compiled out
         server.on(filePath.c_str(), HTTP_GET, [filePath](AsyncWebServerRequest *request) { serveProtectedFile(request, filePath); });
         server.on(aliasPath.c_str(), HTTP_GET, [filePath](AsyncWebServerRequest *request) { serveProtectedFile(request, filePath); });
       }
@@ -7594,7 +7678,9 @@ server.on("/settings", HTTP_POST, [](AsyncWebServerRequest *request){
   if (doc.containsKey("autoGenerateMedia")) settings.autoGenerateMedia = doc["autoGenerateMedia"].as<bool>();
   if (doc.containsKey("dlnaEnabled")) {
     settings.dlnaEnabled = doc["dlnaEnabled"].as<bool>();
+#if NOMAD_FEAT_DLNA
     dlnaSetEnabled(settings.dlnaEnabled);
+#endif
   }
   if (doc.containsKey("dnsCatchAll")) {
     settings.dnsCatchAll = doc["dnsCatchAll"].as<bool>();
@@ -8588,6 +8674,7 @@ server.on("/api/wifi-scan", HTTP_GET, [](AsyncWebServerRequest *request){
       request->send(200, "text/plain", "OK: entering ROM download (flash) mode...");
       g_enterFlashMode = true;
     });
+#if NOMAD_FEAT_USB_MSC_DEV   // Backseat: no card-reader mode, so no way into it
   server.on("/enterUsb", HTTP_POST, [](AsyncWebServerRequest *request){
     if (!checkAdminAuth(request)) { request->send(401, "application/json", "{\"error\":\"Unauthorized\"}"); return; }
     Serial.println(">>> /enterUsb handler hit");
@@ -8596,10 +8683,11 @@ server.on("/api/wifi-scan", HTTP_GET, [](AsyncWebServerRequest *request){
     set_boot_mode(USB_MODE);
     ESP.restart();             
   });
+#endif
 
 
 // ─── USB‑mode switch: jump to USB MSC on Boot‑button press ───
-#if NOMAD_BOOT_BUTTON_PIN >= 0
+#if NOMAD_BOOT_BUTTON_PIN >= 0 && NOMAD_FEAT_USB_MSC_DEV
 attachInterrupt(NOMAD_BOOT_BUTTON_PIN, [](){
   bootButtonPressed = true;
 }, FALLING);
@@ -8641,7 +8729,7 @@ attachInterrupt(NOMAD_BOOT_BUTTON_PIN, [](){
     j += ",\"usbMscDevice\":" + String(NOMAD_HAS_USB_MSC_DEV ? "true" : "false");
     j += ",\"usbHost\":" + String(NOMAD_HAS_USB_HOST ? "true" : "false");
     j += ",\"flashUi\":" + String(NOMAD_HAS_FLASH_UI ? "true" : "false");
-    j += ",\"thumbnailer\":" + String(NOMAD_HAS_THUMBNAILER ? "true" : "false");
+    j += ",\"thumbnailer\":" + String(NOMAD_HAS_THUMBNAILER && NOMAD_FEAT_THUMBS ? "true" : "false");
     j += ",\"nativeBt\":" + String(NOMAD_HAS_NATIVE_BT ? "true" : "false");
     j += ",\"ethernet\":" + String(nomadEthSupported() ? "true" : "false");
     j += ",\"cardPowerSwitch\":" + String(NOMAD_SD_PWR_PIN >= 0 ? "true" : "false");
@@ -8829,18 +8917,26 @@ attachInterrupt(NOMAD_BOOT_BUTTON_PIN, [](){
 #if NOMAD_BENCH
   nomadBenchRegister(server);
 #endif
+  // Backseat: whatever is compiled out answers 404 (pages, folders, API), see backseat_config.h
+  if (kFeatOffMask || !NOMAD_FEAT_PARTY || !NOMAD_FEAT_NET_UPDATE) server.addMiddleware(nomadFeatureOffMiddleware);
+#if NOMAD_FEAT_NET_UPDATE
   nomadUpdateRegister(server);
+#endif
   nomadHealthRegister(server);
   nomadActRegister(server);
   nomadStorageHealthRegister(server);
   nomadFirmwareRegister(server);
   nomadSupportRegister(server);
+#if NOMAD_FEAT_PARTY
   nomadPartyRegister(server);
+#endif
   nomadUsageRegister(server);
-#ifndef NOMAD_NO_ZIMSERVE
+#if !defined(NOMAD_NO_ZIMSERVE) && NOMAD_FEAT_ARCHIVE
   nomadZimRegister(server);
 #endif
+#if NOMAD_FEAT_CHAT
   nomadChatRegister(server);
+#endif
   server.begin();
   nomadFirmwareServerUp();
   lv_textarea_set_text(ui_MediaGen, "");
@@ -9088,9 +9184,13 @@ void loop() {
         checkStreamingTimeout();
     }
 
+#if NOMAD_FEAT_DLNA
     dlnaTick();  // periodic SSDP alive announcements, cheap no-op when off
+#endif
     nomadReapTasks();  // free background tasks that have finished (their stacks are in PSRAM)
+#if NOMAD_FEAT_CHAT
     nomadChatTick();   // new chat messages onto the card, once a second
+#endif
     nomadMenuTick();   // the menu's optional tiles, looked at again every 30 s
 
     delay(10);
