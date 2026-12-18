@@ -1837,7 +1837,13 @@ static bool nomadFeatureOffPath(const String &url) {
 // something is compiled out.
 static void nomadFeatureOffMiddleware(AsyncWebServerRequest *request, ArMiddlewareNext next) {
   bool off = nomadFeatureOffPath(request->url());
-  for (size_t i = 0, n = request->params(); !off && i < n; ++i) {
+  // The admin's file browser may still list and tidy a folder whose feature is compiled
+  // out (a card made from the template has Books, Games and so on taking up room). Only
+  // the file-management routes, only for a signed-in admin; they serve no file contents.
+  const String &u = request->url();
+  const bool adminFiles = (u == "/listfiles" || u == "/delete" || u == "/rename" || u == "/mkdir") &&
+                          checkAdminAuth(request);
+  for (size_t i = 0, n = request->params(); !off && !adminFiles && i < n; ++i) {
     const AsyncWebParameter *p = request->getParam(i);
     if (p && !p->isFile() && nomadIsPathParam(p->name())) off = nomadFeatureOffPath(p->value());
   }
