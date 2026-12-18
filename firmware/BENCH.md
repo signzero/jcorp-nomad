@@ -159,3 +159,20 @@ curl -X POST "$B/bench/radio?reset=1"             # forget the stored state
 
 `/bench/stream?sndbuf=N` forces every media and blast socket to N bytes regardless of
 the pool (0 turns that off again); use it only to find a ceiling, not as a setting.
+
+## Background read-ahead (A/B on one build)
+
+Backseat reads films ahead on a task of its own (`NOMAD_PREFETCH`, see `BackseatPrefetch.h`).
+To see what it is worth, run the six-film test twice on the same bench build:
+
+```
+curl -X POST 'http://192.168.4.1/bench/stream?prefetch=0'   # fills read the card themselves, as upstream
+./bench_multi.sh ...                                        # note total Mbit/s and stalls
+curl -X POST 'http://192.168.4.1/bench/stream?prefetch=1'   # read-ahead on
+./bench_multi.sh ...
+curl 'http://192.168.4.1/bench/stats'                        # "tuning" -> "prefetch"
+```
+
+In `prefetch`: `hits` against `misses` is how often a fill was served from memory, `waits`
+how often a fill had to wait for the reader, `readUs / reads` the average time of one 64 KB
+card read, and `failed` or `noRoom` above zero means some films fell back to direct reads.

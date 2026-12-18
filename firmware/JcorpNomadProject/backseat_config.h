@@ -388,6 +388,7 @@
 #endif
 #ifndef BACKSEAT_SERIAL_NONBLOCK
 #define BACKSEAT_SERIAL_NONBLOCK (BACKSEAT ? 1 : 0)
+#endif
 
 // ---- Section 7: interface delivery ---------------------------------------------------
 //
@@ -412,6 +413,33 @@
 // 0 = upstream: plain files, ETag from each file's size and time, 10 minutes for assets.
 #ifndef NOMAD_UI_GZIP
 #define NOMAD_UI_GZIP BACKSEAT
+#endif
+
+// ---- Section 8: background read-ahead -----------------------------------------------
+//
+// 1 = a film that has been playing for a moment is read ahead by a task of its own, into a
+// ring in PSRAM, so the network task copies from memory instead of waiting on the card
+// (BackseatPrefetch.h). Needs a chip whose SD controller can DMA into PSRAM (the P4); on
+// any other it compiles out. Upstream: 0 (every fill reads the card itself).
+// PSRAM used: NOMAD_PF_RING_KB per film being watched, at most NOMAD_MEDIA_SLOTS of them
+// (8 x 512 KB = 4 MB of the NANO's 32 MB). No internal RAM beyond the task's control block.
+#ifndef NOMAD_PREFETCH
+#define NOMAD_PREFETCH (BACKSEAT ? 1 : 0)
+#endif
+// The ring per film. 512 KB is about a second of a 4 Mbit/s film: enough to ride out a
+// slow card moment without stalling the viewer.
+#ifndef NOMAD_PF_RING_KB
+#define NOMAD_PF_RING_KB 512
+#endif
+// Bytes per card read by the reader. A power of two; the ring must be a multiple of it.
+// 64 KB is one command for 128 sectors, against upstream's 8-16 KB.
+#ifndef NOMAD_PF_CHUNK_KB
+#define NOMAD_PF_CHUNK_KB 64
+#endif
+// A reply gets a ring once it has sent this much and has at least this much left, so the
+// short range requests players open to probe a file never trigger read-ahead.
+#ifndef NOMAD_PF_START_KB
+#define NOMAD_PF_START_KB 128
 #endif
 
 #endif  // BACKSEAT_CONFIG_H

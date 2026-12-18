@@ -94,7 +94,7 @@ class BsPfRing {
     if (_eof) { Lock::exit(); return 0; }
     if (_head >= _tail) _base = _tail = _head & ~(uint64_t)511;   // empty: start again here
     const uint64_t h = _head, t = _tail;
-    const size_t ahead = (size_t)(t - h);
+    const size_t ahead = t > h ? (size_t)(t - h) : 0;   // tail was rounded down, it can sit just below head
     const size_t held = (size_t)(t - (h & ~(uint64_t)511));
     size_t n = 0;
     if (t < _limit && ahead < targetFor(_consumed) && _size - held >= _chunk) {
@@ -114,6 +114,13 @@ class BsPfRing {
     Lock::enter();
     _tail += got;
     if (got < n) _eof = true;
+    _reading = false;
+    Lock::exit();
+  }
+
+  // Producer: the read planned didn't happen (card busy). Nothing changes, plan() again later.
+  void cancel() {
+    Lock::enter();
     _reading = false;
     Lock::exit();
   }

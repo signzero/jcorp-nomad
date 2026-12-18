@@ -32,6 +32,7 @@ static bool run(unsigned seed, size_t ring, size_t chunk, uint64_t fileSize, uin
       size_t got = off >= fileSize ? 0 : (fileSize - off < n ? (size_t)(fileSize - off) : n);
       for (size_t i = 0; i < got; i++) dst[i] = byteAt(off + i);
       if (prng() % 7 == 0) std::this_thread::sleep_for(std::chrono::microseconds(prng() % 200));
+      if (prng() % 31 == 0) { r.cancel(); continue; }   // card busy: the read didn't happen
       r.produced(n, got);
       reads++;
     }
@@ -48,6 +49,7 @@ static bool run(unsigned seed, size_t ring, size_t chunk, uint64_t fileSize, uin
       pos += n;
     } else {
       misses++;                                   // the direct read: a jump the ring didn't see
+      std::this_thread::sleep_for(std::chrono::microseconds(150 + rng() % 400));   // a card read takes time
       size_t m = want < 16384 ? want : 16384;
       if (pos + m > fileSize) m = (size_t)(fileSize - pos);
       pos += m;

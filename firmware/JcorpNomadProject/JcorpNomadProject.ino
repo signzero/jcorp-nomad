@@ -277,6 +277,7 @@ volatile bool mediaStreamingActive = false; // Flag to indicate active media str
 volatile bool g_fwPausingMedia = false;      // Nomad is fetching new firmware: media waits (NomadFirmware.h)
 volatile unsigned long lastStreamIoMs = 0;  // last time a streaming request/fill touched the SD
 SemaphoreHandle_t sdMutex = NULL;
+#include "BackseatPrefetch.h"   // films read ahead on their own task (needs sdMutex, nomadCreateTask)
 #include <map>
 static uint32_t nextStreamId = 1;
 // NomadFile64 so streams can seek and size past 4 GB on exFAT. Move-only, like the
@@ -626,6 +627,7 @@ static String nomadTuningJson() {
   j += ",\"coreSndbuf\":" + String((unsigned)TCP_SND_BUF);
   j += ",\"tcpMss\":" + String((unsigned)TCP_MSS);
   j += ",\"alignedReads\":" + String(g_nomadAlignedReads ? "true" : "false");
+  j += ",\"prefetch\":" + nomadPrefetchJson();
   j += ",\"raBytes\":" + String((unsigned)g_nomadRaBytes);
   j += ",\"raBufferHeld\":" + String(g_nomadRaDma ? "true" : "false");
   j += ",\"mediaSlots\":" + String((int)MEDIA_SLOTS);
@@ -3325,6 +3327,9 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
   // Per-response read-ahead (NomadReadAhead.h). Empty until the mode is on and a fill
   // needs it, freed with the response.
   auto raCache = std::make_shared<NomadReadAheadCache>();
+  // Background read-ahead for this reply (BackseatPrefetch.h). Empty until the reply has
+  // sent enough to be a film being watched; gone with the reply.
+  auto pfClient = std::make_shared<NomadPrefetchClient>();
   // The last byte this response promised. A Content-Length response can't stop short,
   // see the filler.
   const uint64_t lastByte = endByte;
@@ -3333,7 +3338,7 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
   AsyncWebServerResponse *response = request->beginResponse(
     mimeType,
     contentLength,
-    [streamId, streamPos, lastByte, streamFilePath, raCache](uint8_t *buffer, size_t maxLen, size_t index) -> size_t {
+    [streamId, streamPos, lastByte, streamFilePath, raCache, pfClient](uint8_t *buffer, size_t maxLen, size_t index) -> size_t {
       // busy mutex isnt end-of-data: returning 0 truncates the response, TRY_AGAIN retries later
       if (streamingFilesMutex && xSemaphoreTake(streamingFilesMutex, pdMS_TO_TICKS(150)) != pdTRUE) {
         return RESPONSE_TRY_AGAIN;
@@ -3382,8 +3387,14 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
       const int64_t fillT0 = esp_timer_get_time();
       // the read-ahead buffer is taken the first time a film needs it (fills all run on the
       // network task, so two can't race for it); if it can't be had, the plain path below
-      if (g_nomadAlignedReads && !g_nomadRaDma && !g_nomadRaTried) nomadReadAheadEnsureBuffer();
-      if (g_nomadAlignedReads && g_nomadRaDma) {
+      // read-ahead first: if this reply's ring has the bytes, the fill is a copy and the
+      // card isn't touched from this task at all (any size, the 16 KB cap is for card reads)
+      const size_t pfGot = g_nomadPrefetch ? nomadPrefetchTake(*pfClient, *streamPos, buffer, maxLen) : 0;
+      if (!pfGot && g_nomadAlignedReads && !g_nomadRaDma && !g_nomadRaTried) nomadReadAheadEnsureBuffer();
+      if (pfGot) {
+        bytesRead = pfGot;
+        *streamPos += bytesRead;
+      } else if (g_nomadAlignedReads && g_nomadRaDma) {
         // aligned multi-sector reads into the DMA buffer, served from this response's cache
         bytesRead = nomadReadAheadFill(*raCache, file, *streamPos, buffer, toRead, sdMutex, sdBusy);
         *streamPos += bytesRead;
@@ -3399,6 +3410,8 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
       } else {
         sdBusy = true;  // transient: retry this fill later, don't truncate
       }
+      if (!pfGot && bytesRead && g_nomadPrefetch)
+        nomadPrefetchAdvance(*pfClient, streamFilePath, *streamPos, bytesRead, lastByte);
       // Hand the handle back once this response has sent its range, so the next chunk
       // rejoins it instead of opening a second one. A response that dies early never gets
       // here, its handle is freed by going quiet (STREAM_BUSY_QUIET_MS).

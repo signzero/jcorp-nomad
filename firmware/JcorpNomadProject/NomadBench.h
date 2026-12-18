@@ -12,7 +12,7 @@
 //   GET  /bench/stats[?reset=1]        what the media fill path has been asked to do, the
 //                                      tuning in force, and low-water marks since the last
 //                                      reset (DMA free, internal free, most films at once)
-//   POST /bench/stream?aligned=0|1[&chunk=N][&sndbuf=N][&cap=N][&pool=N]
+//   POST /bench/stream?aligned=0|1[&chunk=N][&sndbuf=N][&cap=N][&pool=N][&prefetch=0|1]
 //                                      switch the read-ahead (NomadReadAhead.h); sndbuf=N
 //                                      forces every media/blast socket to N (0 = off);
 //                                      cap=/pool= change NOMAD_MEDIA_SNDBUF and
@@ -642,6 +642,9 @@ static void nomadBenchRegister(AsyncWebServer &server) {
     if (c.length()) {
       size_t n = (size_t)c.toInt() & ~(size_t)511;
       if (n >= 512 && n <= NOMAD_RA_MAX) g_nomadRaBytes = n;
+    }
+    if (r->hasParam("prefetch")) {   // background read-ahead on or off, for an A/B on one build
+      g_nomadPrefetch = NOMAD_PREFETCH && r->getParam("prefetch")->value() == "1";
     }
     if (a == "1") {
       if (!nomadReadAheadEnsureBuffer()) { r->send(503, "application/json", "{\"error\":\"no DMA buffer\"}"); return; }
