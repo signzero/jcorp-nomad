@@ -3513,6 +3513,9 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
     // no raise at all while DMA memory is short: the card and the radio link need it more
     share -= share % TCP_MSS;
     if (share > 5744 && streamDmaFree() < STREAM_DMA_FLOOR + share) share = 0;
+    // the budget is for films and downloads: a cover or a page asset through this handler
+    // is gone in a moment and keeps the core's window
+    if (!(isMediaStream || download)) share = 0;
     if (share > 5744) { *sndGrant = share; g_nomadSndGranted += share; }
 #endif
     nomadRaiseSndBuf(request, share > 5744 ? share : 0);
