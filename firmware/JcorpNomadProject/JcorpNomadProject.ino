@@ -61,6 +61,7 @@
 #include "usb_mode.h"
 #include "boot_mode.h" // library for firmware switching
 #include "freertos/idf_additions.h"   // xTaskCreatePinnedToCoreWithCaps / vTaskDeleteWithCaps
+#include "BackseatLog.h"   // Backseat: logs readable over WiFi, boot record. Before anything prints.
 
 
 struct BreakdownStats {
@@ -5917,6 +5918,7 @@ void serveProtectedFile(AsyncWebServerRequest *request, const String& filePath) 
 #include "NomadStorageHealth.h"   // the card: who made it, read errors since boot, a quick read check
 #include "NomadFirmware.h"   // new firmware over the air or from a file, checked, with a way back
 #include "NomadSupport.h"    // safe mode after repeated crashes, and the support file's build/crash part
+#include "BackseatStability.h"   // Backseat: watchdogs, self-healing, /health, /logs
 #include "NomadParty.h"      // watch together: a host, a code, everyone at the same moment, and voting
 #include "NomadZimServe.h"  // archive pages served from the ZIM by Nomad, for phones without a service worker
 #include "NomadChat.h"      // the chat page's messages: numbered as they arrive, kept in PSRAM, logged to /.chat
@@ -5944,6 +5946,8 @@ struct NomadUpload {
   const char *failMsg = "";
 };
 static std::map<AsyncWebServerRequest *, NomadUpload> g_uploads;
+// for the Backseat supervisor: only sized, never walked, so it takes no lock
+static bool nomadUploadsActive() { return !g_uploads.empty(); }
 
 // .<name>.<total>.nomad-part: hidden, so no index or listing shows it, and tied to the
 // size, so a different file under the same name never resumes onto it
@@ -6236,6 +6240,7 @@ static void nomadFsSelfTest() {
 void setup() {
     Serial.begin(115200);
     delay(100);
+    bsEarlyBoot();         // Backseat: boot record, log capture (BackseatLog.h)
     nomadFirmwareBoot();   // new firmware proving itself, or the result of going back
     nomadSafeBoot();       // count crash restarts, safe mode at three in a row, read the stored crash
     Serial.println("=== Booting Nomad (debug) ===");
@@ -8835,6 +8840,7 @@ attachInterrupt(NOMAD_BOOT_BUTTON_PIN, [](){
   nomadStorageHealthRegister(server);
   nomadFirmwareRegister(server);
   nomadSupportRegister(server);
+  bsStabilityRegister(server);   // Backseat: /health, /logs, the supervisor
   nomadPartyRegister(server);
   nomadUsageRegister(server);
 #ifndef NOMAD_NO_ZIMSERVE
@@ -9016,6 +9022,7 @@ attachInterrupt(NOMAD_BOOT_BUTTON_PIN, [](){
 // main loop
 
 void loop() {
+    bsLoopBeat();          // Backseat: the supervisor watches for a stuck loop()
     nomadFirmwareTick();
     nomadSafeTick();
     nomadUsageTick();
