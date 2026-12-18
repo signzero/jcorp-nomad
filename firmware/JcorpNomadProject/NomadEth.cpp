@@ -4,14 +4,14 @@
 #include "nomad_board.h"
 
 bool nomadEthSupported() {
-#if NOMAD_HAS_ETHERNET
+#if NOMAD_HAS_ETHERNET && NOMAD_FEAT_ETHERNET
   return true;
 #else
   return false;
 #endif
 }
 
-#if !NOMAD_HAS_ETHERNET
+#if !(NOMAD_HAS_ETHERNET && NOMAD_FEAT_ETHERNET)
 
 bool nomadEthBegin() { return false; }
 bool nomadEthLinkUp() { return false; }

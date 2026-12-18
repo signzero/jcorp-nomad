@@ -1651,7 +1651,9 @@ function renderPerms() {
   if (!body) return;
   const box = (kind, key, on, label) =>
     `<input type="checkbox" class="perm" data-kind="${kind}" data-page="${key}" ${on ? 'checked' : ''} aria-label="${label}">`;
-  body.innerHTML = UI_PAGES.map(([key, label]) => `<tr>
+  // pages this firmware was built without (featuresOff) have nothing to switch
+  const builtOff = Array.isArray(uiCfg.featuresOff) ? uiCfg.featuresOff : [];
+  body.innerHTML = UI_PAGES.filter(([key]) => !builtOff.includes(key)).map(([key, label]) => `<tr>
       <td>${label}</td>
       <td>${box('show', key, !uiCfg.hiddenPages.includes(key), label + ': show on the menu')}</td>
       <td>${DL_PAGES.includes(key) ? box('dl', key, !uiCfg.dlOff.includes(key), label + ': downloads') : '<span class="na">&ndash;</span>'}</td>
@@ -1677,7 +1679,9 @@ function paintPermMasters() {
 let _permTimer = null;
 function savePerms() {
   const off = (kind) => [...document.querySelectorAll(`#ui-pages input[data-kind="${kind}"]`)].filter(i => !i.checked).map(i => i.dataset.page);
-  uiCfg.hiddenPages = off('show');
+  // keep what was hidden among the built-out pages, which have no row, for a build that has them
+  const builtOff = Array.isArray(uiCfg.featuresOff) ? uiCfg.featuresOff : [];
+  uiCfg.hiddenPages = off('show').concat(uiCfg.hiddenPages.filter(k => builtOff.includes(k)));
   uiCfg.dlOff = off('dl');
   uiCfg.ulOff = off('ul');
   uiCfg.downloadsDisabled = !document.getElementById('ui-downloads').checked;
@@ -2353,6 +2357,7 @@ const Firmware = {
     pull.disabled = pick.disabled = busy || !d.signed || !d.spare || d.proving;
     pull.disabled = pull.disabled || !d.canPull;
     pull.title = d.canPull ? '' : 'Needs WiFi Mode, on a network with internet';
+    if (d.pullBuilt === false) pull.style.display = 'none';   // built without fetching (Backseat): from a file only
     const msg = this.el('fw-msg');
     if (!d.signed) msg.textContent = "This build has no update key, so it can only be updated over USB.";
     else if (!d.spare) msg.textContent = "Nomad has no spare firmware slot. Update it once over USB from nomadflash.";
