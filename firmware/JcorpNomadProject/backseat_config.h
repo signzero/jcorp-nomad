@@ -426,7 +426,8 @@
 // (BackseatPrefetch.h). Needs a chip whose SD controller can DMA into PSRAM (the P4); on
 // any other it compiles out. Upstream: 0 (every fill reads the card itself).
 // PSRAM used: NOMAD_PF_RING_KB per film being watched, at most NOMAD_MEDIA_SLOTS of them
-// (8 x 512 KB = 4 MB of the NANO's 32 MB). No internal RAM beyond the task's control block.
+// (8 x 512 KB = 4 MB of the NANO's 32 MB). Internal RAM: a few hundred bytes per film (the
+// file handle and bookkeeping) and the task's control block; its stack is in PSRAM.
 #ifndef NOMAD_PREFETCH
 #define NOMAD_PREFETCH (BACKSEAT ? 1 : 0)
 #endif
@@ -436,7 +437,8 @@
 #define NOMAD_PF_RING_KB 512
 #endif
 // Bytes per card read by the reader. A power of two; the ring must be a multiple of it.
-// 64 KB is one command for 128 sectors, against upstream's 8-16 KB.
+// SdFat splits a read at each cluster boundary, so 64 KB is one card command only where
+// clusters are 64 KB or more (a 256 GB exFAT card: 128 KB). Upstream reads 8-16 KB.
 #ifndef NOMAD_PF_CHUNK_KB
 #define NOMAD_PF_CHUNK_KB 64
 #endif

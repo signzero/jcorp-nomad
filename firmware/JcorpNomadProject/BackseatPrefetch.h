@@ -5,12 +5,18 @@
 // each read is a small one (8-16 KB a command).
 //
 // Here a film that has been playing for a moment gets a ring in PSRAM, and one low-priority
-// task keeps every ring topped up ahead of its viewer with large reads (64 KB a command)
+// task keeps every ring topped up ahead of its viewer with large reads (64 KB at a time; one card command where the clusters are that big)
 // that go from the card straight into the ring: the P4's SD controller can DMA into PSRAM
 // (SOC_SDMMC_PSRAM_DMA_CAPABLE), so there is no bounce buffer and no internal RAM in it.
 // A fill is then a memcpy. When the ring doesn't have the bytes (a film just started, a
 // slow card, the reader fell behind) the fill reads the card itself exactly as before, so
 // this can only ever add a faster path, never take one away.
+//
+// A browser plays a film as a string of replies of at most 8 MB each. The ring and its open
+// file outlive the reply: when a reply ends they wait a few seconds, and the next reply for
+// the same file takes them over, already positioned and (when it carries straight on) still
+// full. Opening the file afresh for every reply would cost a path lookup each time and, on
+// FAT32, a walk of the cluster chain from the start of the file.
 //
 // Build switch NOMAD_PREFETCH (backseat_config.h), runtime switch g_nomadPrefetch
 // (/bench/stream?prefetch=0|1 on a bench build). The ring logic is in
@@ -32,7 +38,7 @@
 #endif
 
 struct NomadPrefetchStats {
-  uint32_t started, noRoom, failed;      // rings begun, refused (no slot or memory), given up on
+  uint32_t started, adopted, noRoom, failed;   // rings begun / taken over by the next reply / refused / given up on
   uint32_t hits, misses, waits;          // fills served from a ring / by the card / after waiting for the reader
   uint32_t reads, busy;                  // card reads by the reader / skipped because the card lock was held
   uint64_t hitBytes, readBytes, readUs;
@@ -60,15 +66,15 @@ struct BsPfLock {
   static inline void exit() { portEXIT_CRITICAL(&g_bsPfMux); }
 };
 
-// One film's read-ahead. Shared by the reply that plays it and the reader task; whichever
-// lets go last frees it. Only the reader task touches `file`.
+// One film's read-ahead. Shared by the reply that plays it and the reader task's table;
+// whichever lets go last frees it. Only the reader task touches `file`, `opened`, `errors`.
 struct BsPfState {
   BsPfRing<BsPfLock> ring;
   NomadFile64 file;
   String path;
   bool opened = false;
   uint8_t errors = 0;
-  std::atomic<bool> dead{false};     // the reply has gone
+  std::atomic<uint32_t> orphanAt{0}; // millis() | 1 when its reply went; 0 while a reply owns it
   std::atomic<bool> failed{false};   // the reader gave up: the fill uses the card itself
   ~BsPfState() { if (ring.buffer()) heap_caps_free(ring.buffer()); }
 };
@@ -77,11 +83,15 @@ struct BsPfState {
 struct NomadPrefetchClient {
   std::shared_ptr<BsPfState> st;
   uint64_t served = 0;     // bytes this reply has sent so far
-  bool tried = false;      // one attempt to start per reply
-  ~NomadPrefetchClient() { if (st) st->dead.store(true); }
+  bool tried = false;      // one attempt to start a ring per reply
+  bool looked = false;     // one look for a ring left by the previous reply
+  ~NomadPrefetchClient() { if (st) st->orphanAt.store(millis() | 1); }
 };
 
-static const int BS_PF_SLOTS = NOMAD_MEDIA_SLOTS + 2;
+// One per media slot: a ring waiting for its next reply holds its place, so six films
+// never need more than six.
+static const int BS_PF_SLOTS = NOMAD_MEDIA_SLOTS;
+static const uint32_t BS_PF_KEEP_MS = 4000;      // how long a ring waits for the next reply
 static std::shared_ptr<BsPfState> g_bsPfSlots[BS_PF_SLOTS];
 static SemaphoreHandle_t g_bsPfReg = nullptr;    // guards g_bsPfSlots, never held over a card read
 static TaskHandle_t g_bsPfTaskHandle = nullptr;
@@ -97,6 +107,7 @@ static bool bsPfStep(BsPfState &s) {
     g_pfStats.busy++;
     return false;
   }
+  s.ring.reading();
   const int64_t t0 = esp_timer_get_time();
   if (!s.opened) s.opened = s.file.open(s.path.c_str());
   const size_t got = s.opened ? s.file.readAt(off, dst, n) : 0;
@@ -125,7 +136,15 @@ static void bsPfTask(void *) {
       s = g_bsPfSlots[i];
       xSemaphoreGive(g_bsPfReg);
       if (!s) continue;
-      if (s->dead.load() || s->failed.load()) {
+      const uint32_t orphan = s->orphanAt.load();
+      if (s->failed.load() || (orphan && (uint32_t)(millis() - orphan) > BS_PF_KEEP_MS)) {
+        // Out of the table first, and only if no reply took it over meanwhile (adoption
+        // clears orphanAt under this same lock). After that nobody else can reach the file.
+        bool mine = false;
+        xSemaphoreTake(g_bsPfReg, portMAX_DELAY);
+        if (g_bsPfSlots[i] == s && (s->failed.load() || s->orphanAt.load())) { g_bsPfSlots[i].reset(); mine = true; }
+        xSemaphoreGive(g_bsPfReg);
+        if (!mine) continue;
         // close the file here, under the card lock, so the last reference (which may be
         // dropped on the network task) has nothing left to do but free memory
         if (s->opened) {
@@ -134,11 +153,9 @@ static void bsPfTask(void *) {
           s->opened = false;
           if (locked && sdMutex) xSemaphoreGive(sdMutex);
         }
-        xSemaphoreTake(g_bsPfReg, portMAX_DELAY);
-        if (g_bsPfSlots[i] == s) g_bsPfSlots[i].reset();
-        xSemaphoreGive(g_bsPfReg);
         continue;
       }
+      if (orphan) continue;              // waiting for its next reply: nothing to read for
       if (!g_nomadPrefetch) continue;
       if (bsPfStep(*s)) worked = true;   // one read each per pass: the films take turns
     }
@@ -184,8 +201,29 @@ static void bsPfStart(NomadPrefetchClient &c, const String &path, uint64_t pos, 
   bsPfKick();
 }
 
+// A reply's first fill: is the ring of the reply before it (same file) still waiting?
+static void bsPfAdopt(NomadPrefetchClient &c, const String &path, uint64_t pos, uint64_t lastByte) {
+  c.looked = true;
+  if (!g_bsPfReg || xSemaphoreTake(g_bsPfReg, pdMS_TO_TICKS(2)) != pdTRUE) return;
+  for (int i = 0; i < BS_PF_SLOTS && !c.st; i++) {
+    const std::shared_ptr<BsPfState> &s = g_bsPfSlots[i];
+    if (s && s->orphanAt.load() && !s->failed.load() && s->path == path) {
+      s->orphanAt.store(0);
+      c.st = s;
+    }
+  }
+  xSemaphoreGive(g_bsPfReg);
+  if (!c.st) return;
+  c.tried = true;
+  c.st->ring.rebind(pos, lastByte + 1);   // carries on if pos is where the ring is, else starts again there
+  g_pfStats.adopted++;
+  bsPfKick();
+}
+
 // The fill: up to want bytes at pos out of this reply's ring. 0 = read the card instead.
-static size_t nomadPrefetchTake(NomadPrefetchClient &c, uint64_t pos, uint8_t *out, size_t want) {
+static size_t nomadPrefetchTake(NomadPrefetchClient &c, const String &path, uint64_t pos, uint64_t lastByte,
+                                uint8_t *out, size_t want) {
+  if (!c.st && !c.looked) bsPfAdopt(c, path, pos, lastByte);
   if (!c.st || c.st->failed.load()) return 0;
   BsPfState &s = *c.st;
   size_t n = s.ring.take(pos, out, want);
@@ -225,7 +263,7 @@ static void nomadPrefetchAdvance(NomadPrefetchClient &c, const String &path, uin
 #else   // !NOMAD_PREFETCH
 
 struct NomadPrefetchClient {};
-static inline size_t nomadPrefetchTake(NomadPrefetchClient &, uint64_t, uint8_t *, size_t) { return 0; }
+static inline size_t nomadPrefetchTake(NomadPrefetchClient &, const String &, uint64_t, uint64_t, uint8_t *, size_t) { return 0; }
 static inline void nomadPrefetchAdvance(NomadPrefetchClient &, const String &, uint64_t, size_t, uint64_t) {}
 
 #endif  // NOMAD_PREFETCH
@@ -238,7 +276,7 @@ static String nomadPrefetchJson() {
   j += ",\"ringKb\":" + String((int)NOMAD_PF_RING_KB) + ",\"chunkKb\":" + String((int)NOMAD_PF_CHUNK_KB);
   j += ",\"startKb\":" + String((int)NOMAD_PF_START_KB);
 #endif
-  j += ",\"started\":" + String(p.started) + ",\"noRoom\":" + String(p.noRoom) + ",\"failed\":" + String(p.failed);
+  j += ",\"started\":" + String(p.started) + ",\"adopted\":" + String(p.adopted) + ",\"noRoom\":" + String(p.noRoom) + ",\"failed\":" + String(p.failed);
   j += ",\"hits\":" + String(p.hits) + ",\"misses\":" + String(p.misses) + ",\"waits\":" + String(p.waits);
   j += ",\"reads\":" + String(p.reads) + ",\"busy\":" + String(p.busy);
   j += ",\"hitBytes\":" + String((unsigned long long)p.hitBytes);

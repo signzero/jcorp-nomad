@@ -3391,7 +3391,7 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
       // network task, so two can't race for it); if it can't be had, the plain path below
       // read-ahead first: if this reply's ring has the bytes, the fill is a copy and the
       // card isn't touched from this task at all (any size, the 16 KB cap is for card reads)
-      const size_t pfGot = g_nomadPrefetch ? nomadPrefetchTake(*pfClient, *streamPos, buffer, maxLen) : 0;
+      const size_t pfGot = g_nomadPrefetch ? nomadPrefetchTake(*pfClient, streamFilePath, *streamPos, lastByte, buffer, maxLen) : 0;
       if (!pfGot && g_nomadAlignedReads && !g_nomadRaDma && !g_nomadRaTried) nomadReadAheadEnsureBuffer();
       if (pfGot) {
         bytesRead = pfGot;

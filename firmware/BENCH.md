@@ -174,5 +174,6 @@ curl 'http://192.168.4.1/bench/stats'                        # "tuning" -> "pref
 ```
 
 In `prefetch`: `hits` against `misses` is how often a fill was served from memory, `waits`
-how often a fill had to wait for the reader, `readUs / reads` the average time of one 64 KB
+how often a fill had to wait for the reader, `adopted` how often a reply took over the ring
+of the reply before it, `readUs / reads` the average time of one read-ahead
 card read, and `failed` or `noRoom` above zero means some films fell back to direct reads.
