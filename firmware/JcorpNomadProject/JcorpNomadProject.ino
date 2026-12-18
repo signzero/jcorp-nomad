@@ -7554,6 +7554,16 @@ server.on("/api/ui-config", HTTP_GET, [](AsyncWebServerRequest *request){
     copy = g_uiConfigJson;
     if (uiCfgMutex) xSemaphoreGive(uiCfgMutex);
   }
+#if NOMAD_UI_FEATURES_OFF
+  // Backseat: what is compiled out, for the pages to hide. Added here, never stored.
+  if (copy.startsWith("{")) {
+    const String off = nomadFeaturesOffJson();
+    if (off.length() > 2) {
+      copy.trim();
+      copy = String("{\"featuresOff\":") + off + (copy.length() > 2 ? "," : "") + copy.substring(1);
+    }
+  }
+#endif
   AsyncWebServerResponse *r = request->beginResponse(200, "application/json", copy);
   r->addHeader("Cache-Control", "no-cache, no-store");
   request->send(r);

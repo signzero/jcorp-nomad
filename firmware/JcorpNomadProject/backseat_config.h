@@ -101,6 +101,14 @@
 #define NOMAD_USE_LVGL (NOMAD_HAS_DISPLAY || !NOMAD_FEAT_HEADLESS)
 
 // ---- Section 2: media-only interface defaults --------------------------------------
+//
+// GET /api/ui-config also carries "featuresOff": the menu page keys compiled out above.
+// nomad-utils.js folds them into hiddenPages, so the menu, search and the chat button
+// leave them out, and the admin panel stops offering them. Never saved to the card.
+// 0 = the answer is byte-for-byte upstream's.
+#ifndef NOMAD_UI_FEATURES_OFF
+#define NOMAD_UI_FEATURES_OFF BACKSEAT
+#endif
 
 // ---- Section 3: Wi-Fi and SD tuning ------------------------------------------------
 

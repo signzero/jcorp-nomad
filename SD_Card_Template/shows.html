@@ -1131,6 +1131,8 @@ function openActionModalForEpisode(ep){
     updateShowBadge(findShowDirForEpisodePath(ep.path));
   };
   downloadButton.onclick = ()=>{ closeActionModal(); startDownload(ep); };
+  // a build without Watch together (featuresOff, Backseat) doesn't offer it
+  NomadUI.config().then(c => { if ((c.featuresOff || []).includes('party')) document.getElementById('togetherButton').style.display = 'none'; });
   // host a watch party of this episode
   document.getElementById('togetherButton').onclick = ()=>{
     const title = `${currentShow ? currentShow.name + ' · ' : ''}${ep.name || ''}`.slice(0, 70);
