@@ -5918,6 +5918,7 @@ void serveProtectedFile(AsyncWebServerRequest *request, const String& filePath) 
 #include "NomadStorageHealth.h"   // the card: who made it, read errors since boot, a quick read check
 #include "NomadFirmware.h"   // new firmware over the air or from a file, checked, with a way back
 #include "NomadSupport.h"    // safe mode after repeated crashes, and the support file's build/crash part
+#include "BackseatStability.h"   // Backseat: watchdogs, self-healing, /health, /logs
 #include "NomadParty.h"      // watch together: a host, a code, everyone at the same moment, and voting
 #include "NomadZimServe.h"  // archive pages served from the ZIM by Nomad, for phones without a service worker
 #include "NomadChat.h"      // the chat page's messages: numbered as they arrive, kept in PSRAM, logged to /.chat
@@ -8837,6 +8838,7 @@ attachInterrupt(NOMAD_BOOT_BUTTON_PIN, [](){
   nomadStorageHealthRegister(server);
   nomadFirmwareRegister(server);
   nomadSupportRegister(server);
+  bsStabilityRegister(server);   // Backseat: /health, /logs, the supervisor
   nomadPartyRegister(server);
   nomadUsageRegister(server);
 #ifndef NOMAD_NO_ZIMSERVE
@@ -9018,6 +9020,7 @@ attachInterrupt(NOMAD_BOOT_BUTTON_PIN, [](){
 // main loop
 
 void loop() {
+    bsLoopBeat();          // Backseat: the supervisor watches for a stuck loop()
     nomadFirmwareTick();
     nomadSafeTick();
     nomadUsageTick();
