@@ -320,4 +320,29 @@
 #define NOMAD_BENCH 0
 #endif
 
+// ---- Section 7: interface delivery ---------------------------------------------------
+//
+// 1 = the interface in flash goes out smaller and is asked for less often:
+//   - a flash file is sent as its pre-compressed "<name>.gz" sibling (Content-Encoding: gzip,
+//     the original Content-Type) when the image has one and the request's Accept-Encoding
+//     allows gzip, else as the plain file. firmware/build-p4.sh makes the siblings
+//     (gzip -9 of html/css/js/json/svg/txt/ico) and keeps the plain files too: flash is the one
+//     thing there is plenty of, a client that doesn't take gzip costs no RAM to inflate
+//     for, and the code that reads interface files (the marker index.html, the updater's
+//     hashes) reads what it always did.
+//   - a flash file's ETag is the image's build id plus a stamp of what flash holds, so a
+//     page's revalidation ("no-cache") is a 304 answered from RAM, without opening a file.
+//   - a script or style the image's pages name by a content hash (build-p4.sh rewrites
+//     "x.js?v=50" to "x.js?v=50-h1a2b3c4d" in the image's HTML) is "immutable" for a year:
+//     no request at all on later pages. Any other ?v= keeps upstream's 10 minutes.
+//   - the captive-portal pages (index.html, appleindex.html) go the same way.
+// The image must be built to match (build-p4.sh reads -DNOMAD_UI_GZIP / -DBACKSEAT=0 from
+// NOMAD_EXTRA_DEFS, or takes --ui-gzip / --no-ui-gzip). A mismatch is harmless: without
+// siblings or hash tags in the image this firmware sends plain files with upstream's
+// caching, and a 0 build never looks at a sibling.
+// 0 = upstream: plain files, ETag from each file's size and time, 10 minutes for assets.
+#ifndef NOMAD_UI_GZIP
+#define NOMAD_UI_GZIP BACKSEAT
+#endif
+
 #endif  // BACKSEAT_CONFIG_H
