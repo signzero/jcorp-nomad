@@ -489,6 +489,10 @@ static bool g_sdStatTrusted = false;
 // before any walk says used=0, and the trust gate used to keep that 0 over the card's own
 // count, so after a restart free space ignored every film loaded by a card reader.
 static bool g_usedFromWalk = false;
+// set once usedBytes() has been measured on this boot. A snapshot loaded after that only
+// fills in what a measurement doesn't give (trust state); its used figure is from before
+// the restart, and the card may have been changed in a card reader since.
+static bool g_usedMeasuredThisBoot = false;
 const char* SD_USAGE_FILE = "/.system-index/sd_usage.json";
 static unsigned long lastScanTime = 0;
 volatile bool sdbarDirty = false;
@@ -4554,12 +4558,21 @@ bool loadSdUsageFromFile() {
                   (unsigned long long)t, (unsigned long long)now);
     return false;
   }
+  g_sdStatTrusted  = doc["statTrusted"] | false;
+  lastScanTime     = 0;
+  if (g_usedMeasuredThisBoot) {
+    // The card was measured a moment ago, at boot. Keep that: it counts films copied on in
+    // a card reader since the snapshot was written, which the snapshot can't.
+    g_usedFromWalk = false;
+    Serial.printf("[SDBAR] Saved usage used=%llu ignored: measured %llu on this boot
+",
+                  (unsigned long long)u, (unsigned long long)cachedUsedBytes);
+    return true;
+  }
   cachedTotalBytes = t;
   cachedUsedBytes  = u;
-  g_sdStatTrusted  = doc["statTrusted"] | false;
   // older snapshots don't say: treat them as unwalked, so the first fresh stat replaces them
   g_usedFromWalk   = doc["walked"] | false;
-  lastScanTime     = 0;
   Serial.printf("[SDBAR] Loaded saved usage: total=%llu used=%llu (trusted=%s)\n",
                 (unsigned long long)cachedTotalBytes, (unsigned long long)cachedUsedBytes,
                 g_sdStatTrusted ? "yes" : "no");
@@ -4616,6 +4629,7 @@ bool refreshCachedTotalsFromStat(uint64_t &outStatUsedBytes, uint32_t mutexTimeo
   if (g_sdStatTrusted || (!g_usedFromWalk && fresh) || cachedUsedBytes > total) {
     cachedUsedBytes = used;
   }
+  if (fresh) g_usedMeasuredThisBoot = true;
   sdbarDirty = true;
   return true;
 }
