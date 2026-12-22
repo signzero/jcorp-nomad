@@ -487,6 +487,16 @@ static bool g_sdStatTrusted = false;
 const char* SD_USAGE_FILE = "/.system-index/sd_usage.json";
 static unsigned long lastScanTime = 0;
 volatile bool sdbarDirty = false;
+
+// A file the firmware deleted gives its bytes back to the cached figure, the way a
+// finished upload adds them (cachedUsedBytes += u.have). Without this the figure only
+// grew until the next trusted measurement, and the upload's "Card full" check (507)
+// used it. Sizes are file lengths, not clusters, so it stays an estimate until then.
+static void nomadNoteFreed(uint64_t bytes) {
+  if (!bytes) return;
+  cachedUsedBytes = cachedUsedBytes > bytes ? cachedUsedBytes - bytes : 0;
+  sdbarDirty = true;
+}
 volatile int activeStreams = 0;
 struct IndexBuildArgs {
   String dir;   // directory path to build index for (ex: "/Music/Album")
@@ -1946,9 +1956,14 @@ bool deleteRecursive(String path) {
 
   if (!entry.isDirectory()) {
     entry.close();
+    uint64_t sz = 0;
+    time_t mt;
+    if (!SD_MMC.fileStat64(path.c_str(), sz, mt)) sz = 0;
     // removeAll: the union shows one entry for a name on both the card and the drive, so
     // remove() would leave a hidden copy behind.
-    return SD_MMC.removeAll(path.c_str()) > 0;
+    const bool gone = SD_MMC.removeAll(path.c_str()) > 0;
+    if (gone) nomadNoteFreed(sz);
+    return gone;
   }
 
   File child;
@@ -4423,9 +4438,13 @@ void handleDelete(AsyncWebServerRequest *request) {
     if (wasDirectory) {
         success = deleteRecursive(filename);
     } else {
+        uint64_t sz = 0;
+        time_t mt;
+        if (!SD_MMC.fileStat64(filename.c_str(), sz, mt)) sz = 0;
         const int copies = SD_MMC.removeAll(filename.c_str());
         if (copies > 1) webLogf("info", "Removed %d copies of '%s' (card and drive)", copies, filename.c_str());
         success = copies > 0;
+        if (success) nomadNoteFreed(sz);
     }
 
     if (sdMutex) xSemaphoreGive(sdMutex);
