@@ -6241,6 +6241,17 @@ void serveProtectedFile(AsyncWebServerRequest *request, const String& filePath) 
 //   POST /upload-cancel  path=/Gallery/a.jpg&total=N  drops the part
 // Without total= (the theme and menu files) a request is the whole file, and a part it
 // leaves unfinished is removed.
+// Size of each upload's write-behind buffer (below). A multiple of the sector size; 0
+// turns it off (every chunk written as it arrives, as upstream).
+#ifndef NOMAD_UPLOAD_BUF
+#define NOMAD_UPLOAD_BUF (BACKSEAT ? 32768 : 0)
+#endif
+// Leave at least this much DMA-capable internal memory for the radio link and films when
+// taking a buffer; below it the upload falls back to writing each chunk as it comes.
+#define NOMAD_UPLOAD_BUF_DMA_SPARE (96 * 1024)
+
+// The helpers are members, not free functions: the Arduino builder would put prototypes
+// for free functions taking a NomadUpload above this definition.
 struct NomadUpload {
   File f;
   String part, finalPath;
@@ -6263,53 +6274,44 @@ struct NomadUpload {
   NomadUpload(const NomadUpload &) = delete;
   NomadUpload &operator=(const NomadUpload &) = delete;
   ~NomadUpload() { if (buf) heap_caps_free(buf); }
+
+  // Write what is buffered to the part. Caller holds sdMutex. Returns false if the card
+  // took less than all of it (`have` then says how much it did take).
+  bool flush() {
+    if (!bufLen) return true;
+    const size_t n = bufLen;
+    bufLen = 0;
+    const size_t w = f.write(buf, n);
+    have += w;
+    return w == n;
+  }
+
+  // Add one chunk. Caller holds sdMutex. Returns false once the card refuses a write.
+  bool add(const uint8_t *data, size_t len) {
+#if NOMAD_UPLOAD_BUF > 0
+    if (!buf && heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL) >
+                    NOMAD_UPLOAD_BUF + NOMAD_UPLOAD_BUF_DMA_SPARE) {
+      buf = (uint8_t *)heap_caps_aligned_alloc(64, NOMAD_UPLOAD_BUF, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    }
+    if (buf) {
+      while (len) {
+        const size_t n = std::min(len, (size_t)NOMAD_UPLOAD_BUF - bufLen);
+        memcpy(buf + bufLen, data, n);
+        bufLen += n;
+        data += n;
+        len -= n;
+        if (bufLen == NOMAD_UPLOAD_BUF && !flush()) return false;
+      }
+      return true;
+    }
+#endif
+    if (!flush()) return false;   // nothing buffered unless memory ran short mid-file
+    const size_t w = f.write(data, len);
+    have += w;
+    return w == len;
+  }
 };
 static std::map<AsyncWebServerRequest *, NomadUpload> g_uploads;
-
-// Size of each upload's write-behind buffer. A multiple of the sector size; 0 turns the
-// buffer off (every chunk written as it arrives, as upstream).
-#ifndef NOMAD_UPLOAD_BUF
-#define NOMAD_UPLOAD_BUF (BACKSEAT ? 32768 : 0)
-#endif
-// Leave at least this much DMA-capable internal memory for the radio link and films when
-// taking a buffer; below it the upload falls back to writing each chunk as it comes.
-#define NOMAD_UPLOAD_BUF_DMA_SPARE (96 * 1024)
-
-// Write what is buffered to the part. Caller holds sdMutex. Returns false if the card
-// took less than all of it (u.have then says how much it did take).
-static bool nomadUploadFlush(NomadUpload &u) {
-  if (!u.bufLen) return true;
-  const size_t n = u.bufLen;
-  u.bufLen = 0;
-  const size_t w = u.f.write(u.buf, n);
-  u.have += w;
-  return w == n;
-}
-
-// Add one chunk. Caller holds sdMutex. Returns false once the card refuses a write.
-static bool nomadUploadWrite(NomadUpload &u, const uint8_t *data, size_t len) {
-#if NOMAD_UPLOAD_BUF > 0
-  if (!u.buf && heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL) >
-                    NOMAD_UPLOAD_BUF + NOMAD_UPLOAD_BUF_DMA_SPARE) {
-    u.buf = (uint8_t *)heap_caps_aligned_alloc(64, NOMAD_UPLOAD_BUF, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-  }
-  if (u.buf) {
-    while (len) {
-      const size_t n = std::min(len, (size_t)NOMAD_UPLOAD_BUF - u.bufLen);
-      memcpy(u.buf + u.bufLen, data, n);
-      u.bufLen += n;
-      data += n;
-      len -= n;
-      if (u.bufLen == NOMAD_UPLOAD_BUF && !nomadUploadFlush(u)) return false;
-    }
-    return true;
-  }
-#endif
-  if (!nomadUploadFlush(u)) return false;   // nothing buffered unless memory ran short mid-file
-  const size_t w = u.f.write(data, len);
-  u.have += w;
-  return w == len;
-}
 // for the Backseat supervisor: only sized, never walked, so it takes no lock
 static bool nomadUploadsActive() { return !g_uploads.empty(); }
 
@@ -7506,7 +7508,7 @@ server.on(
           const String body = String("{\"error\":\"SD busy\",\"have\":") + String((unsigned long long)u.have) + "}";
           // the part is closed under the lock, if the card is still busy, onDisconnect does it
           if (!sdMutex || xSemaphoreTake(sdMutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
-            if (u.f) { nomadUploadFlush(u); u.f.close(); }
+            if (u.f) { u.flush(); u.f.close(); }
             if (!u.total) SD_MMC.removeOn(u.vol, u.part.c_str());
             if (sdMutex) xSemaphoreGive(sdMutex);
             g_uploads.erase(it);
@@ -7596,7 +7598,7 @@ server.on(
         if (d == g_uploads.end()) return;
         Serial.println("[Upload] Client disconnected mid-upload");
         if (!sdMutex || xSemaphoreTake(sdMutex, pdMS_TO_TICKS(3000)) == pdTRUE) {
-          if (d->second.f) { nomadUploadFlush(d->second); d->second.f.close(); }
+          if (d->second.f) { d->second.flush(); d->second.f.close(); }
           if (!d->second.total) SD_MMC.removeOn(d->second.vol, d->second.part.c_str());
           if (sdMutex) xSemaphoreGive(sdMutex);
         }
@@ -7609,7 +7611,7 @@ server.on(
     NomadUpload &u = it->second;
     // the last chunk also pushes out whatever is still buffered, before `have` is used
     if (!u.failCode && (len || final)) {
-      const bool ok = nomadUploadWrite(u, data, len) && (!final || nomadUploadFlush(u));
+      const bool ok = u.add(data, len) && (!final || u.flush());
       if (!ok) {
         // a write the card refused: full, or no memory for the transfer just now
         u.f.close();
@@ -7624,7 +7626,7 @@ server.on(
     if (!final) return;
 
     if (u.failCode) {
-      if (u.f) { nomadUploadFlush(u); u.f.close(); }   // what came before the refused chunk is good
+      if (u.f) { u.flush(); u.f.close(); }   // what came before the refused chunk is good
       nomadUploadJson(request, u.failCode, String("{\"error\":\"") + u.failMsg + "\",\"have\":" + String((unsigned long long)u.have) + "}");
       g_uploads.erase(it);
       return;
