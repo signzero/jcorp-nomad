@@ -5021,15 +5021,12 @@ void startNomadMDNS() {
   }
 }
 
-// dhcps usually starts inside WiFi.softAP(), but after an AP restart it can silently
-// stay down. clients then associate but get no lease and self-assign 169.254.x.x.
-// Restart it if it isnt running, heap is logged in case low internal DRAM is what
-// stopped it claiming its pool. (issue #126)
 // WiFi.softAP() returns before the hotspot's start event has come back from the C6 over
 // ESP-Hosted, and the bandwidth switch restarts it again. Until that event the AP netif is
 // down: dhcps only arms itself to start later, and enableDhcpCaptivePortal() refuses with
 // "AP must be first started". So wait for it, a bounded time, before touching either.
-// Returns true once it has started. Never longer than maxMs (well under the watchdog).
+// Returns true once it has started. The Backseat supervisor calls both functions in a row
+// under its 12 s watchdog, so the two waits together stay at 6 s.
 static bool waitApStarted(const char *phase, uint32_t maxMs) {
   const uint32_t t0 = millis();
   while (!WiFi.AP.started()) {
@@ -5044,8 +5041,12 @@ static bool waitApStarted(const char *phase, uint32_t maxMs) {
   return true;
 }
 
+// dhcps usually starts inside WiFi.softAP(), but after an AP restart it can silently
+// stay down. clients then associate but get no lease and self-assign 169.254.x.x.
+// Restart it if it isnt running, heap is logged in case low internal DRAM is what
+// stopped it claiming its pool. (issue #126)
 void ensureApDhcpServer(const char *phase) {
-  waitApStarted(phase, 5000);
+  waitApStarted(phase, 2000);
   esp_netif_t *ap = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
   if (!ap) {
     Serial.printf("[DHCP] (%s) AP netif handle unavailable\n", phase);
@@ -5087,7 +5088,7 @@ void ensureApDhcpServer(const char *phase) {
 // Call after the AP is up. dhcps has to be stopped to take an option, which is fine at
 // boot since no client has connected yet.
 void apAdvertiseDns() {
-  waitApStarted("dns", 5000);
+  waitApStarted("dns", 4000);
   esp_netif_t *ap = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
   if (!ap) {
     Serial.println("[DNS] AP netif unavailable - cannot advertise a DNS server");
