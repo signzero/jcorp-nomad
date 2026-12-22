@@ -4564,8 +4564,7 @@ bool loadSdUsageFromFile() {
     // The card was measured a moment ago, at boot. Keep that: it counts films copied on in
     // a card reader since the snapshot was written, which the snapshot can't.
     g_usedFromWalk = false;
-    Serial.printf("[SDBAR] Saved usage used=%llu ignored: measured %llu on this boot
-",
+    Serial.printf("[SDBAR] Saved usage used=%llu ignored: measured %llu on this boot\n",
                   (unsigned long long)u, (unsigned long long)cachedUsedBytes);
     return true;
   }
