@@ -5025,7 +5025,27 @@ void startNomadMDNS() {
 // stay down. clients then associate but get no lease and self-assign 169.254.x.x.
 // Restart it if it isnt running, heap is logged in case low internal DRAM is what
 // stopped it claiming its pool. (issue #126)
+// WiFi.softAP() returns before the hotspot's start event has come back from the C6 over
+// ESP-Hosted, and the bandwidth switch restarts it again. Until that event the AP netif is
+// down: dhcps only arms itself to start later, and enableDhcpCaptivePortal() refuses with
+// "AP must be first started". So wait for it, a bounded time, before touching either.
+// Returns true once it has started. Never longer than maxMs (well under the watchdog).
+static bool waitApStarted(const char *phase, uint32_t maxMs) {
+  const uint32_t t0 = millis();
+  while (!WiFi.AP.started()) {
+    if (millis() - t0 >= maxMs) {
+      Serial.printf("[AP] (%s) hotspot still not started after %lu ms\n", phase, (unsigned long)maxMs);
+      return false;
+    }
+    delay(20);
+  }
+  const uint32_t waited = millis() - t0;
+  if (waited >= 20) Serial.printf("[AP] (%s) hotspot started after %lu ms\n", phase, (unsigned long)waited);
+  return true;
+}
+
 void ensureApDhcpServer(const char *phase) {
+  waitApStarted(phase, 5000);
   esp_netif_t *ap = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
   if (!ap) {
     Serial.printf("[DHCP] (%s) AP netif handle unavailable\n", phase);
@@ -5067,6 +5087,7 @@ void ensureApDhcpServer(const char *phase) {
 // Call after the AP is up. dhcps has to be stopped to take an option, which is fine at
 // boot since no client has connected yet.
 void apAdvertiseDns() {
+  waitApStarted("dns", 5000);
   esp_netif_t *ap = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
   if (!ap) {
     Serial.println("[DNS] AP netif unavailable - cannot advertise a DNS server");

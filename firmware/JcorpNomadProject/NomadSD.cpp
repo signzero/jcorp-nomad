@@ -41,6 +41,7 @@
 
 #if NOMAD_SD_LDO_CHANNEL >= 0
 #include "sd_pwr_ctrl_by_on_chip_ldo.h"
+#include "esp_log.h"
 #endif
 
 using namespace fs;
@@ -260,8 +261,18 @@ static bool cardInit(bool mode1bit, int freq_khz) {
   if (!s_pwrCtrl) {
     sd_pwr_ctrl_ldo_config_t ldo_config = {};
     ldo_config.ldo_chan_id = NOMAD_SD_LDO_CHANNEL;
-    if (sd_pwr_ctrl_new_on_chip_ldo(&ldo_config, &s_pwrCtrl) != ESP_OK) {
-      log_e("NomadSD: on-chip LDO channel %d would not start", NOMAD_SD_LDO_CHANNEL);
+    // On core 3.3.13 the pin manager has normally switched this channel on at 3.3 V by the
+    // time the pins are set ("periman IO LDO auto" in esp32-hal-ldo.c), and the LDO driver
+    // refuses a second, adjustable claim with two E lines. The rail is up either way, so
+    // hush those two tags for this one call and say what happened at info level.
+    const esp_log_level_t lvLdo = esp_log_level_get("ldo"), lvSdLdo = esp_log_level_get("sd_ldo");
+    esp_log_level_set("ldo", ESP_LOG_NONE);
+    esp_log_level_set("sd_ldo", ESP_LOG_NONE);
+    const esp_err_t ldoErr = sd_pwr_ctrl_new_on_chip_ldo(&ldo_config, &s_pwrCtrl);
+    esp_log_level_set("ldo", lvLdo);
+    esp_log_level_set("sd_ldo", lvSdLdo);
+    if (ldoErr != ESP_OK) {
+      log_i("NomadSD: LDO channel %d already claimed, normally by the core at 3.3 V; the card runs on that", NOMAD_SD_LDO_CHANNEL);
       s_pwrCtrl = nullptr;
     }
   }
