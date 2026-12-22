@@ -565,7 +565,55 @@ const NomadPlyr = {
     });
     if (tap) this._doubleTap(p);
     if (proj) NomadProjector.attach(p);
+    this._iphoneFullscreen(p);
     return p;
+  },
+
+  /* iPhone browsers can't put the player's box in fullscreen, only a bare <video> (iPads
+     can). Plyr's stand-in fills the page, which leaves the address bar and tabs on screen,
+     so here fullscreen opens the iPhone's own video player. Plyr's iosNative option would
+     do that too, but on iPads as well, without subtitles, and doing nothing when the video
+     isn't loaded yet.
+     The page-filling view stays for a video with no length yet, and while a projector
+     correction is on, which the iPhone's player can't show. */
+  _iphoneFullscreen(p){
+    const fs = p.fullscreen;
+    if (!fs || document.fullscreenEnabled || document.webkitFullscreenEnabled) return;
+    if (!p.media || typeof p.media.webkitEnterFullscreen !== 'function') return;
+
+    const fillPage = fs.enter;
+    fs.enter = () => {
+      const v = p.media;
+      if (v.webkitSupportsFullscreen && NomadProjector.isNeutral(NomadProjector.state())) {
+        try { v.webkitEnterFullscreen(); return; } catch (e) { console.warn('[Plyr] iPhone fullscreen refused', e); }
+      }
+      fillPage();
+    };
+
+    // Plyr draws subtitles in the page and keeps the real track hidden. The iPhone's player
+    // only draws tracks that are showing, so switch the chosen one over while it is open.
+    const tracks = () => Array.from(p.media.textTracks || []).filter(t => t.kind === 'subtitles' || t.kind === 'captions');
+    let open = false;
+    const show = () => {
+      if (!open) return;
+      const on = p.currentTrack;   // -1 when subtitles are off
+      tracks().forEach((t, i) => { t.mode = i === on ? 'showing' : (t.mode === 'showing' ? 'hidden' : t.mode); });
+    };
+    // Plyr hides the track again just after each of these, so go after it
+    const showSoon = () => setTimeout(show, 50);
+    // these two don't bubble up to Plyr's box, so listen on the video itself
+    p.media.addEventListener('webkitbeginfullscreen', () => { open = true; show(); });
+    p.on('captionsenabled', showSoon);
+    p.on('languagechange', showSoon);
+    p.on('loadeddata', showSoon);   // the next episode, still in fullscreen
+    p.media.addEventListener('webkitendfullscreen', () => {
+      if (!open) return;
+      open = false;
+      // keep a subtitle choice made in the iPhone's player
+      const list = tracks(), now = list.findIndex(t => t.mode === 'showing');
+      list.forEach(t => { if (t.mode === 'showing') t.mode = 'hidden'; });
+      if (list.length && now !== p.currentTrack) p.currentTrack = now;
+    });
   },
 
   /* Seek previews: the picture under your finger while you drag the progress bar. Nomad-Tools'
