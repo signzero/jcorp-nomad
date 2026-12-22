@@ -484,6 +484,11 @@ static bool pathInUseByStream(const String &path) {
 static uint64_t cachedTotalBytes = 0;
 static uint64_t cachedUsedBytes = 0;
 static bool g_sdStatTrusted = false;
+// true once cachedUsedBytes holds a figure from a real walk of the card (this boot, or a
+// saved one). Until then an unverified stat is still better than nothing: a snapshot saved
+// before any walk says used=0, and the trust gate used to keep that 0 over the card's own
+// count, so after a restart free space ignored every film loaded by a card reader.
+static bool g_usedFromWalk = false;
 const char* SD_USAGE_FILE = "/.system-index/sd_usage.json";
 static unsigned long lastScanTime = 0;
 volatile bool sdbarDirty = false;
@@ -4488,6 +4493,7 @@ void saveSdUsageToFile(uint64_t totalBytes, uint64_t usedBytes, unsigned long ts
   doc["used"]  = usedBytes;
   doc["ts"]    = tsMillis ? tsMillis : millis();
   doc["statTrusted"] = g_sdStatTrusted;
+  doc["walked"] = g_usedFromWalk;
 
   String tmp = String(SD_USAGE_FILE) + ".tmp";
   File f = SD_MMC.open(tmp, FILE_WRITE);
@@ -4551,6 +4557,8 @@ bool loadSdUsageFromFile() {
   cachedTotalBytes = t;
   cachedUsedBytes  = u;
   g_sdStatTrusted  = doc["statTrusted"] | false;
+  // older snapshots don't say: treat them as unwalked, so the first fresh stat replaces them
+  g_usedFromWalk   = doc["walked"] | false;
   lastScanTime     = 0;
   Serial.printf("[SDBAR] Loaded saved usage: total=%llu used=%llu (trusted=%s)\n",
                 (unsigned long long)cachedTotalBytes, (unsigned long long)cachedUsedBytes,
@@ -4573,6 +4581,7 @@ bool refreshCachedTotalsFromStat(uint64_t &outStatUsedBytes, uint32_t mutexTimeo
   static bool haveUsedBytes = false;
   const unsigned long USED_BYTES_TTL_MS = 5UL * 60UL * 1000UL;
   uint64_t used;
+  bool fresh = false;   // measured on this call, not the last call's figure
   bool expensive = SD_MMC.isExFat();
 #if NOMAD_USED_SCAN_WAITS_FOR_FILMS
   // Backseat: not while a film is being served. The walk holds the volume lock the films'
@@ -4583,6 +4592,7 @@ bool refreshCachedTotalsFromStat(uint64_t &outStatUsedBytes, uint32_t mutexTimeo
 #endif
   if (!holdOff && (!expensive || !haveUsedBytes || (millis() - lastUsedMs) >= USED_BYTES_TTL_MS)) {
     used = SD_MMC.usedBytes();
+    fresh = true;
     lastUsedBytes = used;
     lastUsedMs = millis();
     haveUsedBytes = true;
@@ -4601,7 +4611,9 @@ bool refreshCachedTotalsFromStat(uint64_t &outStatUsedBytes, uint32_t mutexTimeo
   // The trust gate stops an unverified stat overwriting a figure a real walk produced.
   // It must not hold a figure that's now impossible: pull the drive and total drops while
   // the walked used stays, so the bar would read more used than exists.
-  if (g_sdStatTrusted || cachedUsedBytes > total) {
+  // Without a walk, take only a fresh measurement: a reused one predates uploads and
+  // deletes made since, which have already moved cachedUsedBytes.
+  if (g_sdStatTrusted || (!g_usedFromWalk && fresh) || cachedUsedBytes > total) {
     cachedUsedBytes = used;
   }
   sdbarDirty = true;
@@ -4856,6 +4868,7 @@ bool scanSDCardUsage() {
   }
 
   cachedUsedBytes = walked;
+  g_usedFromWalk = true;
   g_lastBreakdown.swap(breakdown);
   reconcileStatTrust(cachedUsedBytes);
 
