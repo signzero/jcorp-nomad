@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MP4 start test</title>
+<style>
+  body{margin:0;padding:16px;font:17px/1.4 -apple-system,system-ui,sans-serif;background:#14161a;color:#eee}
+  h1{font-size:22px;margin:0 0 8px}
+  p{margin:0 0 12px}
+  video{width:100%;aspect-ratio:16/9;background:#000;display:block}
+  button{width:100%;margin:12px 0;padding:16px;border:0;border-radius:10px;background:#f28a2e;color:#14161a;font:700 18px system-ui}
+  button:disabled{background:#444;color:#aaa}
+  table{border-collapse:collapse;width:100%;font-size:15px}
+  th,td{padding:7px 4px;text-align:left;border-bottom:1px solid #333}
+  small{color:#aaa;word-break:break-word}
+</style>
+<h1>MP4 start test</h1>
+<p id="msg">Turn Low Power Mode off, then tap Start and leave this page open. It takes about 2 minutes.</p>
+<video id="v" muted playsinline></video>
+<button id="go">Start</button>
+<table><thead><tr><th>Format</th><th>From</th><th>Start</th><th>Skip</th><th>Stalls</th></tr></thead><tbody id="rows"></tbody></table>
+<p id="avg"></p>
+<small id="info"></small>
+<script>
+/* Times first starts of a film as it is now and repacked with a smaller index. Each run
+   uses its own address, so the phone can't reuse what it saved from an earlier one. */
+const OLD = new URLSearchParams(location.search).get('plain') || '/Movies/FILM.mp4';
+const NEW = location.pathname.replace(/[^/]*$/, '') + 'small-index.mp4';
+const once = (path, i) => '/media?file=' + encodeURIComponent(path) + '&run=' + Date.now() + '-' + i;
+const FORMATS = {
+  'Now': { path: OLD, type: 'video/mp4' },
+  'Small index': { path: decodeURIComponent(NEW), type: 'video/mp4' },
+};
+const RUNS = [
+  ['Now', 0, 3300], ['Small index', 0, 3300],
+  ['Small index', 1500, 4200], ['Now', 1500, 4200],
+];
+const LIMIT = 45, WATCH = 8;
+const $ = id => document.getElementById(id), v = $('v');
+const wait = ms => new Promise(r => setTimeout(r, ms));
+
+let failed = null;
+async function moving(from) {          // seconds until the picture moves at the asked-for place
+  const t0 = performance.now();
+  for (;;) {
+    const s = (performance.now() - t0) / 1000;
+    if (failed) return failed;
+    if (!v.seeking && v.currentTime > from + 0.15 && v.currentTime < from + 30) return s;
+    if (s > LIMIT) return 'over ' + LIMIT + ' s';
+    await wait(30);
+  }
+}
+const show = x => typeof x === 'number' ? x.toFixed(1) + ' s' : x;
+
+let runs = 0;
+async function run([name, at, skip]) {
+  const f = FORMATS[name], out = { name, at, stalls: 0 };
+  failed = null;
+  const s = document.createElement('source');
+  s.src = once(f.path, ++runs) + (at ? '#t=' + at : '');
+  s.type = f.type;
+  s.onerror = () => { failed = 'refused'; };
+  v.onerror = () => { failed = 'error ' + (v.error ? v.error.code : ''); };
+  // a player that ignores the start point gets asked again
+  v.onloadedmetadata = () => { if (at && Math.abs(v.currentTime - at) > 3) v.currentTime = at; };
+  v.replaceChildren(s);
+  v.load();
+  v.play().catch(e => { if (e.name === 'NotAllowedError') failed = 'not allowed'; });
+  out.start = await moving(at);
+  if (typeof out.start === 'number') {
+    const count = () => { out.stalls++; };
+    v.addEventListener('waiting', count);
+    await wait(WATCH * 1000);
+    v.removeEventListener('waiting', count);
+    v.currentTime = skip;
+    out.skip = await moving(skip);
+  }
+  v.pause();
+  v.replaceChildren();
+  v.removeAttribute('src');
+  v.load();
+  await wait(3000);                    // let the board close this film first
+  return out;
+}
+
+$('go').onclick = async () => {
+  $('go').disabled = true;
+  $('rows').replaceChildren();
+  $('avg').textContent = '';
+  const all = [];
+  for (let i = 0; i < RUNS.length; i++) {
+    $('msg').textContent = 'Test ' + (i + 1) + ' of ' + RUNS.length + '. Keep this page open.';
+    const r = await run(RUNS[i]);
+    all.push(r);
+    const tr = document.createElement('tr');
+    for (const c of [r.name, r.at ? r.at / 60 + ' min' : 'start', show(r.start), r.skip === undefined ? '-' : show(r.skip), r.stalls]) {
+      const td = document.createElement('td');
+      td.textContent = c;
+      tr.append(td);
+    }
+    $('rows').append(tr);
+  }
+  const mean = (name, key) => {
+    const n = all.filter(r => r.name === name).map(r => r[key]);
+    return n.every(x => typeof x === 'number') ? (n.reduce((a, b) => a + b) / n.length).toFixed(1) + ' s' : 'failed';
+  };
+  $('avg').textContent = Object.keys(FORMATS).map(n => n + ': start ' + mean(n, 'start') + ', skip ' + mean(n, 'skip')).join('. ') + '.';
+  $('msg').textContent = 'Finished. Take a screenshot of this page.';
+  $('go').textContent = 'Run again';
+  $('go').disabled = false;
+};
+$('info').textContent = navigator.userAgent;
+</script>
+</html>
