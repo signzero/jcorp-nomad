@@ -10,10 +10,17 @@
 # top file, which states the bitrate and codecs, an iPhone on a slow link drops every
 # piece. Only use these once the server's pages know to open the .m3u8.
 #
+# Films are H.265, which plays on Apple devices from 2017 on. CODEC=h264 makes files that
+# play on everything, about a third bigger for the same picture.
 # HW=1 uses the Mac's hardware encoder: much faster, lower quality at the same size.
 # Existing results are skipped, so a stopped batch can be started again.
 set -u
-VBR=${VBR:-1600}   # average video kbit/s; peaks are held to 1.5x over about a second
+CODEC=${CODEC:-h265}
+case $CODEC in
+  h265) VBR=${VBR:-1200} ;;   # average video kbit/s; peaks are held to 1.5x over about a second
+  h264) VBR=${VBR:-1600} ;;
+  *) echo "error: CODEC must be h265 or h264" >&2; exit 1 ;;
+esac
 
 die() { echo "error: $*" >&2; exit 1; }
 
@@ -26,15 +33,25 @@ encode() {
   local common=(-map 0:v:0 -map_metadata -1 -map_chapters -1 -sn -dn
     -vf "yadif=deint=interlaced,scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1,format=yuv420p"
     -fpsmax 30 -b:v "${VBR}k" -maxrate "$((VBR * 3 / 2))k" -bufsize "$((VBR * 3 / 2))k"
-    -profile:v high -force_key_frames "expr:gte(t,n_forced*2)")
+    -force_key_frames "expr:gte(t,n_forced*2)")
+  if [ "$CODEC" = h265 ]; then common+=(-profile:v main -tag:v hvc1); else common+=(-profile:v high); fi
   local finish=(-map 0:a:0? -c:a aac -b:a 128k -ac 2 -ar 48000 -chunk_duration 1000000 -movflags +faststart)
   if [ "${HW:-0}" = 1 ]; then
-    ffmpeg -nostdin -v error -stats -y -i "$in" "${common[@]}" -c:v h264_videotoolbox "${finish[@]}" "$tmp"
+    local hw=h264_videotoolbox
+    [ "$CODEC" = h264 ] || hw=hevc_videotoolbox
+    ffmpeg -nostdin -v error -stats -y -i "$in" "${common[@]}" -c:v "$hw" "${finish[@]}" "$tmp"
   else
     work=$(mktemp -d) || return 1
-    local x264=(-c:v libx264 -preset medium -g 60 -sc_threshold 0 -passlogfile "$work/pass")
-    ffmpeg -nostdin -v error -stats -y -i "$in" "${common[@]}" "${x264[@]}" -pass 1 -an -f null /dev/null &&
-      ffmpeg -nostdin -v error -stats -y -i "$in" "${common[@]}" "${x264[@]}" -pass 2 "${finish[@]}" "$tmp"
+    local soft=(-c:v libx264 -preset medium -g 60 -sc_threshold 0 -passlogfile "$work/pass")
+    local one=(-pass 1) two=(-pass 2)
+    if [ "$CODEC" = h265 ]; then
+      # closed groups, so every piece can be played without the one before it
+      local x265="log-level=error:keyint=60:scenecut=0:open-gop=0:stats=$work/pass"
+      soft=(-c:v libx265 -preset medium -forced-idr 1)
+      one=(-x265-params "$x265:pass=1") two=(-x265-params "$x265:pass=2")
+    fi
+    ffmpeg -nostdin -v error -stats -y -i "$in" "${common[@]}" "${soft[@]}" "${one[@]}" -an -f null /dev/null &&
+      ffmpeg -nostdin -v error -stats -y -i "$in" "${common[@]}" "${soft[@]}" "${two[@]}" "${finish[@]}" "$tmp"
     local rc=$?
     rm -rf "$work"
     [ $rc = 0 ]
@@ -48,19 +65,35 @@ rates() {
     END {if (!time) exit 1; avg=all/time; if (peak<avg) peak=avg; printf "%d %d\n", avg, peak}' "$1"
 }
 
+# the H.265 codec name, such as hvc1.1.6.L93.B0, from the settings stored in the file
+hevc_name() {
+  perl -e 'binmode STDIN; read STDIN, my $d, 4194304; my $i = index $d, "hvcC"; exit 1 if $i < 0;
+    my ($p, $compat, @c) = unpack "x C N C7", substr $d, $i + 4, 13;
+    my $level = pop @c;
+    my $flip = oct "0b" . reverse sprintf "%032b", $compat;
+    pop @c while @c && !$c[-1];
+    printf "hvc1.%s%d.%X.%s%d%s", ("", "A", "B", "C")[$p >> 6], $p & 31, $flip, $p & 32 ? "H" : "L", $level,
+      join "", map { sprintf ".%X", $_ } @c' < "$1"
+}
+
 top_playlist() {
   local film=$1 pieces=$2 link=$3 avg peak profile level width height fps codecs
   read -r avg peak < <(rates "$pieces")
   [ -n "${peak:-}" ] || { echo "no pieces found in the playlist" >&2; return 1; }
   field() { ffprobe -v error -select_streams "$1" -show_entries "stream=$2" -of default=nw=1:nk=1 "$film" | head -1; }
-  [ "$(field v:0 codec_name)" = h264 ] || { echo "package only knows H.264 so far" >&2; return 1; }
-  case $(field v:0 profile) in
-    High) profile=6400 ;; Main) profile=4D40 ;; 'Constrained Baseline') profile=42C0 ;;
-    *) echo "unexpected H.264 profile" >&2; return 1 ;;
+  case $(field v:0 codec_name) in
+    hevc) codecs=$(hevc_name "$film") || { echo "no H.265 settings found in the file" >&2; return 1; } ;;
+    h264)
+      case $(field v:0 profile) in
+        High) profile=6400 ;; Main) profile=4D40 ;; 'Constrained Baseline') profile=42C0 ;;
+        *) echo "unexpected H.264 profile" >&2; return 1 ;;
+      esac
+      level=$(field v:0 level)
+      codecs="avc1.$profile$(printf %02X "$level")" ;;
+    *) echo "package expects H.264 or H.265" >&2; return 1 ;;
   esac
-  level=$(field v:0 level) width=$(field v:0 width) height=$(field v:0 height)
+  width=$(field v:0 width) height=$(field v:0 height)
   fps=$(field v:0 avg_frame_rate | awk -F/ '{printf "%.3f", $1/($2?$2:1)}')
-  codecs="avc1.$profile$(printf %02X "$level")"
   case $(field a:0 codec_name) in
     aac) codecs="$codecs,mp4a.40.2" ;;
     '') ;;
@@ -76,7 +109,9 @@ package() {
   base=$(basename "$out" .mp4)
   work=$(mktemp -d "$(dirname "$out")/.package.XXXXXX") || return 1
   # a plain name inside, so spaces and % in titles can't upset ffmpeg; renamed below
-  ffmpeg -nostdin -v error -y -i "$in" -map 0 -c copy -f hls -hls_time 2 -hls_playlist_type vod \
+  local tag=()
+  [ "$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 "$in")" != hevc ] || tag=(-tag:v hvc1)
+  ffmpeg -nostdin -v error -y -i "$in" -map 0 -c copy ${tag[@]+"${tag[@]}"} -f hls -hls_time 2 -hls_playlist_type vod \
     -hls_segment_type fmp4 -hls_flags single_file+independent_segments \
     -hls_segment_filename "$work/film.mp4" "$work/film.m3u8" || { rm -rf "$work"; return 1; }
   local url
@@ -91,7 +126,7 @@ package() {
   return $rc
 }
 
-[ $# -ge 3 ] || { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[ $# -ge 3 ] || { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null || die "ffmpeg is not installed"
 mode=$1 dir=$2; shift 2
 case $mode in encode|package) ;; *) die "first word must be encode or package" ;; esac
