@@ -10,6 +10,7 @@
 const PRE = 'backseat:';
 const MAX_FILES = 400, MAX_LIST = 60, BATCH = 20;
 const SEND_EVERY = 20000, SEND_SOON = 1000, TIMEOUT = 10000;
+const FRESH = 90000;             // places read from the board this recently count as the latest
 const GAPS = [2, 4, 8, 16, 30, 60];
 const CLOCK_OK = Date.UTC(2026, 0, 1) / 1000;
 const FORGET = 2;
@@ -85,6 +86,8 @@ export class Store extends EventTarget {
     this._again = false;
     this._hideSent = '';
     this._lastRefresh = 0;
+    this._read = new Map();     // person id -> when the board last told us their places
+    this._reading = 0;
     this._load();
   }
 
@@ -127,6 +130,15 @@ export class Store extends EventTarget {
   progress(path) {
     const i = this._map(this._id()).get(path);
     return i && i.s !== FORGET ? { p: i.p, d: i.d, s: i.s, t: i.t } : null;
+  }
+
+  /* Are these places the board's latest? If not, asks it. A film started on an old place must
+     not save over a newer one from another device. */
+  current() {
+    const id = this._id(), at = this._read.get(id);
+    if (!id || (at !== undefined && this._now() - at < FRESH)) return true;
+    if (!this._reading && this._now() - this._lastRefresh > 5000) this.refresh();
+    return false;
   }
 
   recent() {
@@ -307,9 +319,12 @@ export class Store extends EventTarget {
   }
 
   async _getProgress(id) {
-    const r = await this._api('/api/progress?who=' + id);
+    let r;
+    this._reading++;
+    try { r = await this._api('/api/progress?who=' + id); } finally { this._reading--; }
     if (!r || !Array.isArray(r.items)) throw new Error('Odd reply from the board');
     if (!this.people.some(p => p.id === id)) return;
+    this._read.set(id, this._now());
     const m = this._map(id), seen = new Set(), revKey = PRE + 'rev:' + id;
     // a lower number than before means the board went back to an older copy
     const wentBack = (r.rev || 0) < Number(this._db.get(revKey) || 0);

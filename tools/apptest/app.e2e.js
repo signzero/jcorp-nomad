@@ -322,6 +322,27 @@ async function odd(browser) {
     ok('not by address either', !await page.locator('#main [data-play]').count());
     await ctx.close(); b.stop();
   });
+  await step('a script refused, then nobody known', null, async () => {
+    const b = await board('--titles', '30', '--family'), ctx = await browser.newContext(SIZES.iphone), page = await ctx.newPage();
+    let no = 2, hide = true;
+    await page.route('**/app/screens.js*', r => no-- > 0 ? r.fulfill({ status: 503, body: '' }) : r.continue());
+    await page.route('**/api/people', r => hide ? r.fulfill({ status: 503, body: '{}' }) : r.continue());
+    await page.goto(b.url + '/app.html');
+    const watch = page.getByRole('button', { name: 'Just watch' });
+    ok('comes back by itself from a refused script', await watch.waitFor({ timeout: 15000 }).then(() => true, () => false));
+    await watch.click();
+    await page.locator('#app').waitFor();
+    hide = false;
+    ok("and asks who's watching once it knows", await page.locator('#who').getByRole('button', { name: 'Aria' }).waitFor({ timeout: 20000 }).then(() => true, () => false));
+    await become(page, 'Aria');
+    await nav(page, 'Search');
+    const id = (await b.get('/api/people')).people.find(p => p.name === 'Aria').id;
+    await page.locator('#q').fill('a');
+    await fetch(b.url + '/api/people?id=' + id, { method: 'DELETE' });
+    await page.evaluate(async () => { const { store } = await import('/app/store.js'); await store.refresh(); });
+    ok('a child taken off elsewhere is asked who they are', await page.locator('#who').getByRole('button', { name: 'Mum' }).waitFor({ timeout: 4000 }).then(() => true, () => false));
+    await ctx.close(); b.stop();
+  });
   await step('a busy board', null, async () => {
     const b = await board('--titles', '30', '--fail', '0.3', '--family'), { ctx, page } = await phone(browser, b, 'iphone', noise);
     await page.locator('#who').getByRole('button', { name: 'Mum' }).waitFor({ timeout: 40000 });

@@ -108,7 +108,7 @@ function check() {
 // The page iPhones and Macs open by themselves on joining the Wi-Fi: it forgets everything
 // when it closes and leaves no way back in. Only there is "Safari" missing from the name
 // (and in the app kept on the Home Screen, which is fine).
-let sheet = /iPhone|iPad|Macintosh/.test(navigator.userAgent) && /AppleWebKit/.test(navigator.userAgent) && !/Safari|Chrome/.test(navigator.userAgent) && !navigator.standalone;
+let sheet = /iPhone|iPad|Macintosh/.test(navigator.userAgent) && /AppleWebKit/.test(navigator.userAgent) && !/Safari|Chrome/.test(navigator.userAgent) && !navigator.standalone && !matchMedia('(display-mode:standalone)').matches;
 let guest = false, ed = null, manage = false, drive = 90, sort = 'new', genre = '', q = '', season = {}, view = null, route = null;
 const inside = () => !!store.who || guest;
 const day = new Date().toDateString();
@@ -176,6 +176,7 @@ addEventListener('popstate', e => {
 /** Draw the current address. moved: a new screen, not the same one with newer facts. */
 function show(moved) {
   route = hash();
+  if (guest && store.people.length) guest = false;             // "Just watch" was for when nobody was known
   const [r, rest] = parts(route), onWho = sheet || r === 'who' || !inside();
   $('#toast').hidden = $('#toast').hidden || moved;
   c = context();
@@ -231,7 +232,7 @@ function changed() {
     if (ed && !whoBox.hidden) {                                // leave someone typing alone
       if (ed.first && store.people.length && !ed.name) ed = null; else return;
     }
-    if (document.activeElement?.id === 'q') { c = context(); return refind(); }
+    if (inside() && document.activeElement?.id === 'q') { c = context(); return refind(); }
     const f = document.activeElement?.closest?.('[data-go],[data-play],[data-list],[data-seen],[data-season],[data-who]'), at = f && [...box().querySelectorAll('button')].indexOf(f);
     keepView();
     show(false);
@@ -330,7 +331,7 @@ function play(key, ep, over) {
         hold(false);
         keepView();
         show(false);
-        if (Date.now() - checked > 60000) check();
+        if (Date.now() - checked > 60000 || status() !== 'ok') check();
       },
     });
   } catch (e) { playing = null; hold(false); console.error(e); toast("That didn't start. Try again."); }
@@ -445,6 +446,7 @@ const wake = () => { if (!document.hidden && Date.now() - checked > 60000) check
 document.addEventListener('visibilitychange', wake);
 addEventListener('pageshow', e => { if (e.persisted) { wake(); changed(); } });
 addEventListener('online', () => check());
+setInterval(() => { if (!document.hidden && !playing && store.who) store.refresh(); }, 60000);   // places from other devices
 
 history.scrollRestoration = 'manual';
 openBox();

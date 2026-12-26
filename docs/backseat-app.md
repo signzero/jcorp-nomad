@@ -74,7 +74,8 @@ shown. `added` is what "New on the card" goes by: the index has no dates. Titles
 `app/store.js` (player's owner) exports `store`, an `EventTarget`:
 - `await store.start()`: reads people, picks up the last person on this phone.
 - `store.known`: false until the board has said who there is, so an empty `people` can be told
-  from no answer. `store.refresh()` asks again.
+  from no answer. `store.refresh()` asks again. `store.current()`: whether the places are the
+  board's latest; until they are the player saves nothing, then moves to a newer place.
 - `store.people`, `store.who` (person or null), `await store.choose(id|null)`,
   `await store.savePerson({id,name,face,level})`, `await store.removePerson(id)`.
 - `store.progress(path)` -> `{p,d,s,t}` or null (a Map lookup, call it freely);

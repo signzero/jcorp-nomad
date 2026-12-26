@@ -128,7 +128,8 @@ function startItem(index, from) {
   Object.assign(P, {
     it, dur: had && had.d || 0, want: null, place: start, moved: false, played: 0, okSince: null, dead: false, durFrom: null, kick: 0, intent: true, blocked: false, stuck: false,
     lastCt: 0, lastMove: now(), lastLife: now(), lastNote: now(), tries: 0, retryAt: 0, probing: 0, ended: false, earlyEnd: -1,
-    skip: 0, dirty: false, drag: null, cues: [], subPick: 0
+    skip: 0, dirty: false, drag: null, cues: [], subPick: 0,
+    ask: from == null && !store.current() ? { until: now() + 30000, t: had ? had.t : 0 } : null
   });
   if (start > 0) P.want = { t: start, why: 'resume', tries: 0, at: 0, sent: false };
   $.title.textContent = it.title || '';
@@ -295,7 +296,7 @@ function settle() {
 /* Never save a place we don't trust: not while still on the way to the saved one, and not
    for a film opened by mistake and closed again within a few seconds. */
 function save(send) {
-  if (!P) return;
+  if (!P || (P.ask && !P.dirty && !P.ended)) return;
   const w = P.want;
   if ((w && w.why === 'resume' && !P.dirty) || P.stuck !== false || !(P.played >= 5 || P.dirty || P.ended)) return;
   const d = length(), p = P.ended ? d : here();
@@ -303,6 +304,18 @@ function save(send) {
   store.note(P.it.path, { p, d, s: P.ended || isFinished(p, d) ? 1 : 0 });
   P.lastNote = now();
   if (send) store.flush();
+}
+
+/* Started before the board had said how far they got elsewhere. Until it does nothing is
+   saved, and if they got further on another device this film goes there. */
+function catchUp() {
+  if (P.dirty || P.ended || now() > P.ask.until) { P.ask = null; return; }
+  if (!store.current()) return;
+  const n = store.progress(P.it.path), old = P.ask.t;
+  P.ask = null;
+  if (!n || n.t <= old || n.s === 1 || n.p <= 5 || isFinished(n.p, n.d) || Math.abs(n.p - here()) < 10) return;
+  seekTo(n.p, 'resume');
+  P.dirty = false;
 }
 
 /* ---------- four times a second ---------- */
@@ -316,6 +329,7 @@ function tick() {
 
   if ((P.retryAt || P.probing) && !v.error && !v.paused && ct > here() + 0.2 && ct < here() + 10) { P.retryAt = P.probing = 0; say(''); }   // it came back by itself
   if (P.retryAt && t >= P.retryAt && !away) { P.retryAt = 0; probe(); }
+  if (P.ask) catchUp();
   settle();
 
   if (!P.want && !v.seeking && v.readyState >= 2 && !v.error && !P.retryAt && !P.probing) {

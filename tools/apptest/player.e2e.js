@@ -23,7 +23,7 @@ function clips() {
   fs.writeFileSync(path.join(CARD, 'one.srt'), '1\r\n00:00:00,000 --> 00:09:00,000\r\nKia ora\r\n');
 }
 
-const net = { mode: 'ok', slow: 0, open: new Set(), log: [], posts: [], prog: {}, reset() { this.mode = 'ok'; this.slow = 0; this.log = []; this.posts = []; this.prog = {}; } };
+const net = { mode: 'ok', slow: 0, late: 0, open: new Set(), log: [], posts: [], prog: {}, reset() { this.mode = 'ok'; this.slow = 0; this.late = 0; this.log = []; this.posts = []; this.prog = {}; } };
 const PAGE = `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>t</title>
 <body style="height:3000px;margin:0;background:#121113;color:#fff"><button id="go" style="padding:30px">Open</button><div id="player" hidden></div>
 <script type="module">
@@ -45,7 +45,8 @@ const server = http.createServer(async (q, r) => {
     r.setHeader('content-type', 'application/json');
     if (p === '/api/people') return r.end('{"rev":1,"people":[{"id":1,"name":"Aria","face":2,"level":2}]}');
     let b = ''; for await (const c of q) b += c;
-    if (q.method === 'POST') { const j = JSON.parse(b); net.posts.push(j); for (const i of j.items || []) net.prog[i.f] = i; return r.end('{"rev":3}'); }
+    if (q.method === 'POST') { const j = JSON.parse(b); net.posts.push(j); for (const i of j.items || []) if (!(net.prog[i.f]?.t >= i.t)) net.prog[i.f] = i; return r.end('{"rev":3}'); }
+    await wait(net.late);
     return r.end(JSON.stringify({ rev: 2, items: Object.values(net.prog), list: [] }));
   }
   const f = media ? path.join(CARD, p) : path.join(APP, p);
@@ -117,6 +118,19 @@ const tests = {
     near(await ct(p), 300, 3);
     assert.ok(await p.evaluate(() => Math.min(...seen) > 290), 'nothing before the place was seen');
     assert.equal(await p.evaluate(() => seeks.length), 1);
+    return p;
+  },
+  async 'a newer place from another device wins, even when it arrives late'() {
+    const f = '/Movies/Film One.mp4';
+    const p = await open({ items: film() }, { saved: { [f]: { p: 30, d: 600, s: 0 } }, stay: true, before: async p => {
+      await p.evaluate(() => { store._read.clear(); store._lastRefresh = -1e9; });
+      net.prog = { [f]: { f, p: 400, d: 600, s: 0, t: Math.floor(Date.now() / 1000) + 5 } }; net.late = 7000;
+    } });
+    await wait(6000);
+    assert.ok(!net.posts.some(x => (x.items || []).some(i => i.p < 300 && i.p > 31)), 'nothing older was sent');
+    await p.waitForFunction(() => v.currentTime > 399 && !v.seeking, null, { timeout: 9000 });
+    await wait(6500);
+    assert.ok(await p.evaluate(f => store.progress(f).p, f) >= 400);
     return p;
   },
   async 'asks again when an early seek is ignored, and never saves 0 meanwhile'() {
