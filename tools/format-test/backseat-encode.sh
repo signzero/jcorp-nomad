@@ -13,7 +13,9 @@
 #
 # Films are H.265, which plays on Apple devices from 2017 on. CODEC=h264 makes files that
 # play on everything, about a third bigger for the same picture.
-# PRESET=medium takes a third longer than the default for H.265, faster, and looks the same.
+# H.265 is one pass of x265 superfast: on a test clip as good as two passes of H.264 at 1600k,
+# as quick, and a sixth smaller. PRESET and PASSES=2 change that; slower presets scored lower.
+# Two of these at once get through a little more film an hour on an Apple Silicon Mac.
 # HW=1 uses the Mac's hardware encoder: six times faster, but fast scenes go blocky and key
 # frames come more often than asked. Not for films people will watch.
 # Existing results are skipped, so a stopped batch can be started again.
@@ -26,8 +28,8 @@
 set -u
 CODEC=${CODEC:-h265}
 case $CODEC in
-  h265) VBR=${VBR:-1200} ;;   # average video kbit/s; peaks are held to 1.5x over about a second
-  h264) VBR=${VBR:-1600} ;;
+  h265) VBR=${VBR:-1220} PRESET=${PRESET:-superfast} PASSES=${PASSES:-1} ;;   # average video kbit/s; peaks are held to 1.5x over about a second
+  h264) VBR=${VBR:-1600} PRESET=${PRESET:-medium} PASSES=${PASSES:-2} ;;
   *) echo "error: CODEC must be h265 or h264" >&2; exit 1 ;;
 esac
 
@@ -143,16 +145,18 @@ encode() {
     ffmpeg -nostdin -v error -stats -y -i "$in" "${common[@]}" -c:v "$hw" "${finish[@]}" "$tmp"
   else
     work=$(mktemp -d) || return 1
-    local soft=(-c:v libx264 -preset "${PRESET:-medium}" -g 60 -sc_threshold 0 -passlogfile "$work/pass")
+    local soft=(-c:v libx264 -preset "$PRESET" -g 60 -sc_threshold 0 -passlogfile "$work/pass")
     local one=(-pass 1) two=(-pass 2)
     if [ "$CODEC" = h265 ]; then
       # closed groups, so every piece can be played without the one before it
       local x265="log-level=error:keyint=60:scenecut=0:open-gop=0:stats=$work/pass"
-      soft=(-c:v libx265 -preset "${PRESET:-faster}" -forced-idr 1)
+      soft=(-c:v libx265 -preset "$PRESET" -forced-idr 1)
       one=(-x265-params "$x265:pass=1") two=(-x265-params "$x265:pass=2")
+      [ "$PASSES" = 1 ] && two=(-x265-params "$x265")
+    elif [ "$PASSES" = 1 ]; then two=()
     fi
-    ffmpeg -nostdin -v error -stats -y -i "$in" "${common[@]}" "${soft[@]}" "${one[@]}" -an -f null /dev/null &&
-      ffmpeg -nostdin -v error -stats -y -i "$in" "${common[@]}" "${soft[@]}" "${two[@]}" "${finish[@]}" "$tmp"
+    { [ "$PASSES" = 1 ] || ffmpeg -nostdin -v error -stats -y -i "$in" "${common[@]}" "${soft[@]}" "${one[@]}" -an -f null /dev/null; } &&
+      ffmpeg -nostdin -v error -stats -y -i "$in" "${common[@]}" "${soft[@]}" ${two[@]+"${two[@]}"} "${finish[@]}" "$tmp"
     local rc=$?
     rm -rf "$work"
     [ $rc = 0 ]
