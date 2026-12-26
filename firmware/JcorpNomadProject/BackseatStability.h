@@ -234,7 +234,7 @@ static void bsApRecover() {
     esp_wifi_set_config(WIFI_IF_AP, &g_bsApConf);
     esp_wifi_start();
   } else {
-    WiFi.softAP(settings.wifiSSID.c_str(), settings.wifiPassword.c_str(), 1, 0, MAX_CLIENTS);
+    WiFi.softAP(settings.wifiSSID.c_str(), settings.wifiPassword.c_str(), g_nomadApChannel, 0, MAX_CLIENTS);
   }
 #if NOMAD_AP_HT20
   esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);

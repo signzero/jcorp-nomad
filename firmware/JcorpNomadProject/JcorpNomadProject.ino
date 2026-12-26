@@ -33,6 +33,7 @@
 #endif
 #include "NomadDNS.h"
 #include "NomadGuardWeb.h" // path rules for every request: /config, the interface, guest writes
+#include "BackseatPlan.h"   // hotspot channel choice, send-budget split
 #include "NomadReadAhead.h" // aligned card reads for media fills (off unless switched on)
 #include <ESPmDNS.h>
 #include <ArduinoJson.h>
@@ -626,6 +627,8 @@ static bool shouldSkipIndexingPath(const String &path) {
 
 // The tuning switches this build runs with (backseat_config.h, Section 3), plus the runtime
 // values the bench build can change, for /api/performance and /bench/stats.
+// the channel the hotspot was started on
+static volatile int g_nomadApChannel = NOMAD_AP_CHANNEL ? NOMAD_AP_CHANNEL : 1;
 static String nomadTuningJson() {
   String j = "{";
   j += "\"backseat\":" + String((int)BACKSEAT);
@@ -643,7 +646,7 @@ static String nomadTuningJson() {
   j += ",\"mediaSlots\":" + String((int)MEDIA_SLOTS);
   j += ",\"maxClients\":" + String((int)MAX_CLIENTS);
   j += ",\"streamDmaFloor\":" + String((unsigned)STREAM_DMA_FLOOR);
-  j += ",\"apChannel\":" + String((int)NOMAD_AP_CHANNEL);
+  j += ",\"apChannel\":" + String(g_nomadApChannel);
   j += ",\"apHt20\":" + String((int)NOMAD_AP_HT20);
   j += ",\"apPsNone\":" + String((int)NOMAD_AP_PS_NONE);
   j += ",\"apBeaconTu\":" + String((int)NOMAD_AP_BEACON_TU);
@@ -3506,7 +3509,7 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
     });
   }
   // A bigger send window makes one viewer a lot faster, but every byte of it is internal
-  // DMA memory. Films split about 40 KB evenly (capped at NOMAD_MEDIA_SNDBUF each), and
+  // DMA memory. Films share one pool (capped at NOMAD_MEDIA_SNDBUF each), and
   // past that fall back to the core's 5,744 B, so the card reads keep the memory they need.
   // Pool and cap are switches (NOMAD_MEDIA_SNDBUF_POOL, NOMAD_MEDIA_SNDBUF).
 #if NOMAD_BENCH
@@ -3515,20 +3518,17 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
   {
     int films = inFlightMediaResponses > 0 ? inFlightMediaResponses : 1;
 #if NOMAD_SNDBUF_DMA_GUARD
-    // A share is set once, when its film starts, and never shrinks. Dividing by the films
-    // open at that moment gave the first few the full cap each and let the total run to
-    // slots x cap. So divide by at least the number of films planned for, and keep a
-    // running total so the windows together never exceed the pool.
-    if (films < NOMAD_SNDBUF_PLAN_FILMS) films = NOMAD_SNDBUF_PLAN_FILMS;
-#endif
+    // A share is set once, when its film starts, and never shrinks. So bsSendShare keeps
+    // some back for the films planned for but not open yet, and a running total stops the
+    // windows together from exceeding the pool.
+    uint32_t share = bsSendShare(g_nomadSndPool, g_nomadSndGranted, films, NOMAD_SNDBUF_PLAN_FILMS,
+                                 g_nomadSndCap, TCP_MSS);
+#else
     uint32_t share = g_nomadSndPool / (uint32_t)films;
     if (share > g_nomadSndCap) share = g_nomadSndCap;
+#endif
 #if NOMAD_SNDBUF_DMA_GUARD
-    const uint32_t left = g_nomadSndPool > g_nomadSndGranted ? g_nomadSndPool - g_nomadSndGranted : 0;
-    if (share > left) share = left;
-    // whole segments (a part segment left over goes out as a short frame of its own), and
     // no raise at all while DMA memory is short: the card and the radio link need it more
-    share -= share % TCP_MSS;
     if (share > 5744 && streamDmaFree() < STREAM_DMA_FLOOR + share) share = 0;
     // the budget is for films and downloads: a cover or a page asset through this handler
     // is gone in a moment and keeps the core's window
@@ -5060,6 +5060,22 @@ static bool waitApStarted(const char *phase, uint32_t maxMs) {
   return true;
 }
 
+// Look around before the hotspot exists, while nobody can be cut off. Any failure gives 1.
+static int pickApChannel() {
+  const uint32_t t0 = millis();
+  int n = -1;
+  if (WiFi.mode(WIFI_STA)) n = WiFi.scanNetworks(false, true, false, 120);   // hidden ones too
+  BsChannelPlan plan;
+  for (int i = 0; i < n; i++) plan.add(WiFi.channel(i), WiFi.RSSI(i));
+  WiFi.scanDelete();
+  const int ch = n < 0 ? 1 : plan.best();
+  Serial.printf("[AP] channel scan: %d networks, load 1/6/11 = %u/%u/%u, using %d (%u ms)\n", n,
+                (unsigned)plan.load[0], (unsigned)plan.load[1], (unsigned)plan.load[2], ch, (unsigned)(millis() - t0));
+  if (n < 0) webLog("Channel scan failed, hotspot stays on channel 1", "warning");
+  else webLogf("info", "Hotspot on channel %d, the quietest with %d networks nearby", ch, n);
+  return ch;
+}
+
 // dhcps usually starts inside WiFi.softAP(), but after an AP restart it can silently
 // stay down. clients then associate but get no lease and self-assign 169.254.x.x.
 // Restart it if it isnt running, heap is logged in case low internal DRAM is what
@@ -5269,8 +5285,9 @@ void startNetwork() {
     g_staMode = false;
     webLogf("info", "Starting WiFi Access Point with SSID: '%s'", settings.wifiSSID.c_str());
     WiFi.onEvent(nomadWiFiEvent);   // the client count comes from here, not from polling
+    if (NOMAD_AP_CHANNEL == 0) g_nomadApChannel = pickApChannel();
     WiFi.mode(WIFI_AP);
-    WiFi.softAP(settings.wifiSSID.c_str(), settings.wifiPassword.c_str(), NOMAD_AP_CHANNEL, 0, MAX_CLIENTS);
+    WiFi.softAP(settings.wifiSSID.c_str(), settings.wifiPassword.c_str(), g_nomadApChannel, 0, MAX_CLIENTS);
     {
       // Read back what the driver actually accepted rather than trusting the request.
       wifi_config_t apConf;
@@ -6025,6 +6042,7 @@ String getMimeType(const String &path) {
   if (path.endsWith(".gif"))  return "image/gif";
   if (path.endsWith(".webp")) return "image/webp";
   if (path.endsWith(".ico"))  return "image/x-icon";
+  if (path.endsWith(".m3u8")) return "application/vnd.apple.mpegurl";
   if (path.endsWith(".ndjson")) return "application/x-ndjson";
   return "application/octet-stream"; // fallback safe binary
 }

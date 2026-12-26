@@ -139,7 +139,7 @@
 // Shared send budget split evenly across the films in flight (bytes, internal RAM). This is
 // the guard that keeps N players from emptying DMA-capable memory; only its size is a switch.
 // Upstream: 40 KB, sized for the S3 (6 films get 6.8 KB each, barely above the core's 5,744).
-// Backseat: 6 films x 8 segments (11,488 B) = 68,928. With NOMAD_SNDBUF_DMA_GUARD the
+// Backseat: 68,928, enough for five films with one of them on a double share. With NOMAD_SNDBUF_DMA_GUARD the
 // pool is a real budget: a running total of what open films hold, never exceeded, so the
 // worst case is the pool plus the core's 5,744 B for each film beyond it.
 // Raise it only with /bench/stream?pool=N and a watch on dmaFree.
@@ -147,12 +147,12 @@
 #define NOMAD_MEDIA_SNDBUF_POOL (BACKSEAT ? 68928 : 40960)
 #endif
 
-// With the guard on, a film's share is the pool divided by at least this many films, so
-// the first viewers don't take the whole pool before the others start (a share is set once
-// and never shrinks). 6 = every one of six films gets 11,488 B. 1 = first come, first served
-// up to NOMAD_MEDIA_SNDBUF each.
+// How many films the pool is planned for, with the guard on. Each film still to come keeps a
+// base share, and the spare goes to the one starting now (bsSendShare in BackseatPlan.h):
+// with 5, a lone film gets 22,976 B and all five together 22,976 + 4 x 11,488 = the pool.
+// Five because the sixth person in the car is driving.
 #ifndef NOMAD_SNDBUF_PLAN_FILMS
-#define NOMAD_SNDBUF_PLAN_FILMS 6
+#define NOMAD_SNDBUF_PLAN_FILMS 5
 #endif
 
 // 1 = round each share down to whole segments, and skip the raise (the film gets the core's
@@ -195,9 +195,11 @@
 #define NOMAD_MAX_CLIENTS (BACKSEAT ? 8 : 10)
 #endif
 
-// Hotspot channel, 1-13. Upstream: 1. Kept at 1; use /bench/air to pick a quieter one.
+// Hotspot channel, 1-13, or 0 to scan at start-up and take the quietest of 1, 6 and 11
+// (adds about 2 s to the boot). Upstream: 1. In a house with loud routers on 1, moving to
+// 11 took the total from about 7 to 10 Mbit/s.
 #ifndef NOMAD_AP_CHANNEL
-#define NOMAD_AP_CHANNEL 1
+#define NOMAD_AP_CHANNEL (BACKSEAT ? 0 : 1)
 #endif
 
 // 1 = hotspot on 20 MHz. Upstream: 0 (40 MHz, the softAP default) although its own comment
