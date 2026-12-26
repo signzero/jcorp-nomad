@@ -14,7 +14,9 @@
 #   ./build-p4.sh --setup      one-off: install esp32 core 3.3.13 + the pinned libraries
 #   ./build-p4.sh              compile firmware + build the interface image
 #   ./build-p4.sh --upload     compile, then flash BOTH the firmware and the interface
-#   ./build-p4.sh --ui-only    rebuild and flash only the interface image (no compile)
+#   ./build-p4.sh --ui-only    rebuild and flash only the interface image (no compile). On
+#                              the NANO only over a firmware already flashed by --nano --upload
+#                              with the same partition table; it checks
 #   ./build-p4.sh --ui-image   build only the interface image and say what is in it (no
 #                              compile, no flashing; --nano for the NANO's partition)
 #   ./build-p4.sh --no-ui      skip the interface image entirely
@@ -226,7 +228,30 @@ if [ "$UIIMAGEONLY" = 0 ] && [ "$UIONLY" = 0 ]; then
   find_acli || exit 1
 fi
 
+# One field of a line in the NANO's partition table: nano_part LABEL COLUMN
+nano_part() { awk -F, -v want="$1" -v col="$2" '{ gsub(/[ \t\r]/, "") } $1 == want { print $col }' "$SKETCHDIR/partitions-nano.csv"; }
+
+# Only the interface is about to be flashed: does the NANO on the port have the partition
+# table this image was made for? Firmware from before partitions-nano.csv, or one put on
+# over Wi-Fi (which never changes the table), doesn't.
+check_nano_table() {
+  local bin="$UI_DIR/board-table.bin"
+  "$ESPTOOL" --chip esp32p4 --port "$PORT" --baud 921600 read-flash 0x8000 0xC00 "$bin" || return 1
+  python3 -I - "$bin" $((UI_PART_OFFSET)) $((UI_PART_SIZE)) <<'PY'
+import struct, sys
+data, want = open(sys.argv[1], "rb").read(), (int(sys.argv[2]), int(sys.argv[3]))
+for at in range(0, len(data) - 31, 32):
+    magic, kind, sub, offset, size, label = struct.unpack("<HBBII16s", data[at:at + 28])
+    if magic == 0x50AA and label.rstrip(b"\0") == b"ffat":
+        if (offset, size) == want:
+            sys.exit(0)
+        sys.exit("the board's interface partition is %d bytes, this image is made for %d" % (size, want[1]))
+sys.exit("the board has no \"ffat\" partition")
+PY
+}
+
 # per-target settings
+PART_HOOK=""
 if [ "$TARGET" = p4 ]; then
   if [ "$P4BOARD" = wifi6 ]; then
     echo "note: building for the ESP32-P4-WIFI6 (32 MB). For the ESP32-P4-NANO use: ./build-p4.sh --nano" >&2
@@ -237,8 +262,10 @@ if [ "$TARGET" = p4 ]; then
   SIZETOOL=riscv32-esp-elf-size
   if [ "$P4BOARD" = nano ]; then
     # The NANO carries 16 MB of flash (GD25Q128), not the WIFI6's 32 MB, so the 32 MB
-    # scheme's UI partition would sit at 26 MB, past the end of the chip. This layout
-    # gives 9.9 MB for the interface, more than the 32 MB board's 6.75 MB. Its data
+    # scheme's UI partition would sit at 26 MB, past the end of the chip. The scheme named
+    # here sets the app size limit; the table itself is the sketch's partitions-nano.csv,
+    # the same but for 2 MB off the end of the interface for "people" (BackseatPeople.h).
+    # That leaves the interface 7.9 MB, more than the 32 MB board's 6.75 MB. Its
     # partition is labelled "ffat". NomadUI mounts NOMAD_UI_PART_LABEL, and LittleFS is
     # fine in a partition whose subtype says fat. esp_sr_16 is the only stock 16 MB
     # scheme with a "spiffs" label, but it carries upload.extra_flags for a speech model,
@@ -246,8 +273,12 @@ if [ "$TARGET" = p4 ]; then
     # with that.
     FQBN="esp32:esp32:esp32p4:${CHIPVAR}USBMode=hwcdc,FlashMode=qio,FlashSize=16M,PSRAM=enabled,PartitionScheme=app3M_fat9M_16MB,DebugLevel=info"
     BUILDPATH="$BUILDROOT/p4nano"
-    UI_PART_OFFSET=0x610000
-    UI_PART_SIZE=0x9E0000
+    UI_PART_OFFSET=$(nano_part ffat 4)
+    UI_PART_SIZE=$(nano_part ffat 5)
+    [ -n "$UI_PART_OFFSET" ] && [ -n "$UI_PART_SIZE" ] || { echo "no ffat line in partitions-nano.csv" >&2; exit 1; }
+    # The core copies a partitions.csv from the sketch folder over the scheme's, for every
+    # board built from it. This replaces that step, so only the NANO gets the NANO's table.
+    PART_HOOK='recipe.hooks.prebuild.3.pattern=/bin/cp -f "{build.source.path}/partitions-nano.csv" "{build.path}/partitions.csv"'
   else
     FQBN="esp32:esp32:esp32p4:${CHIPVAR}USBMode=hwcdc,FlashMode=qio,FlashSize=32M,PSRAM=enabled,PartitionScheme=app13M_data7M_32MB,DebugLevel=info"
     BUILDPATH="$BUILDROOT/p4"
@@ -273,18 +304,18 @@ mkdir -p "$BUILDPATH"
 
 # interface image
 # The set here MUST match nomadUiBelongsInFlash() in NomadUI.cpp: root-level
-# .html/.css/.js, four named files and /assets, except the maps stack (assets/maps/) and
+# .html/.css/.js, four named files, /assets and /app, except the maps stack (assets/maps/) and
 # any single file over NOMAD_UI_FLASH_MAX_FILE (200 KB), which stay on the card and are
 # served from there. Anything else on a card is media and has no business in flash.
 #
-# The whole interface is ~10 MB, against 6.75 MB on the WIFI6 and 9.9 MB on the NANO.
+# The whole interface is ~10 MB, against 6.75 MB on the WIFI6 and 7.9 MB on the NANO.
 # What stays on the card is the map engine and fonts, and the PDF, comic, e-book and chess
 # engines, each only used to open something that's on the card anyway. The rest is ~3 MB,
 # which leaves room on both boards for the interface updater to stage a new copy.
 #
 # With UI_GZIP=1 (the firmware's NOMAD_UI_GZIP) the image also carries "<file>.gz" beside
 # each html/css/js/json/svg/txt/ico file, and the firmware sends that one to a browser that takes
-# gzip. The plain files stay: flash has the room (about 3.4 MB of 9.9 with both), and they
+# gzip. The plain files stay: flash has the room (about 3.5 MB of 7.9 with both), and they
 # are what a client without gzip, the updater's hashes and the firmware's own lookups use.
 # So the 200 KB limit stays on the plain size, which is also the only size the firmware's
 # sync and updater know. The image's HTML then names each local script, style and image by
@@ -293,8 +324,8 @@ mkdir -p "$BUILDPATH"
 # it doesn't depend on which gzip made the copies.
 #
 # Partition geometry is set per board above, from the scheme's own CSV (the "spiffs"
-# line of default_32MB.csv for WIFI6, the "ffat" line of app3M_fat9M_16MB.csv for NANO).
-# It must match the scheme in the FQBN. The image is written to a raw offset, so a
+# line of default_32MB.csv for WIFI6, the "ffat" line of partitions-nano.csv for NANO).
+# It must match the table that is flashed. The image is written to a raw offset, so a
 # mismatch flashes a perfectly good filesystem into the middle of something else.
 # LittleFS geometry comes from the P4 sdkconfig: CONFIG_LITTLEFS_PAGE_SIZE=256, and the
 # block size is the flash sector, 4096. Getting either wrong produces an image that
@@ -316,7 +347,7 @@ build_ui_image() {
 
   local STAGE="$UI_DIR/ui-stage"
   rm -rf "$STAGE"
-  mkdir -p "$STAGE/assets"
+  mkdir -p "$STAGE/assets" "$STAGE/app"
 
   ( cd "$UI_SRC" && for f in *.html *.css *.js; do [ -f "$f" ] && cp "$f" "$STAGE/"; done ) || true
   for f in default-themes.json favicon.ico Logo.png placeholder.jpg; do
@@ -325,6 +356,7 @@ build_ui_image() {
   # -R, and copy the directory's contents rather than a glob: assets/ has subdirectories
   # (leaflet, and its images/), and a plain `cp assets/*` drops every one of them.
   cp -R "$UI_SRC"/assets/. "$STAGE/assets/" 2>/dev/null || true
+  cp -R "$UI_SRC"/app/. "$STAGE/app/" 2>/dev/null || true
   # what stays on the card (see above): listed, then left out of the stage
   local LEFT="$UI_DIR/ui-on-card.txt"
   ( cd "$STAGE" && { find assets/maps -type f 2>/dev/null; find . -type f -size +$((UI_FLASH_MAX_FILE / 1024))k ! -path './assets/maps/*' | sed 's|^\./||'; } | sort ) > "$LEFT"
@@ -346,6 +378,8 @@ build_ui_image() {
     # Name every local script, style and image a page loads by its content: src= and href=
     # in the staged HTML, with no query or only ?v=, that resolve to a staged file which
     # isn't a page. Files left on the card keep their URLs (they aren't in the stage).
+    # The app's scripts keep theirs too: they import each other by plain name, and to a
+    # browser "main.js?v=h..." and "main.js" are two modules, each with its own state.
     python3 -I - "$STAGE" <<'PY'
 import hashlib, os, re, sys
 stage = os.path.realpath(sys.argv[1])
@@ -369,6 +403,8 @@ for d, _, names in os.walk(stage):
             url = m.group(3)
             target = os.path.realpath(os.path.join(stage if url.startswith("/") else d, url.lstrip("/")))
             if not target.startswith(stage + os.sep) or not os.path.isfile(target) or target.endswith(".html"):
+                return m.group(0)
+            if target.startswith(os.path.join(stage, "app") + os.sep) and target.endswith((".js", ".mjs")):
                 return m.group(0)
             refs += 1
             v = (m.group(4) + "-" if m.group(4) else "") + tag(target)
@@ -459,6 +495,10 @@ if [ "$UIONLY" = 1 ]; then
   if [ -z "$PORT" ]; then PORT=$(detect_port); fi
   [ -n "$PORT" ] || { echo "no serial port found; pass -p PORT (e.g. /dev/ttyACM0 or /dev/cu.usbmodemXXXX)" >&2; exit 1; }
   ensure_port_access "$PORT"
+  if [ "$P4BOARD" = nano ] && ! check_nano_table; then
+    echo "nothing was flashed. Flash firmware and interface together once: ./build-p4.sh --nano --upload" >&2
+    exit 1
+  fi
   echo "=== flashing interface image only to $UI_PART_OFFSET on $PORT ==="
   "$ESPTOOL" --chip esp32p4 --port "$PORT" --baud 921600 write-flash "$UI_PART_OFFSET" "$UI_IMAGE"
   exit 0
@@ -471,6 +511,7 @@ echo "    build:  $BUILDPATH"
   --fqbn "$FQBN" \
   --build-property "compiler.cpp.extra_flags=$INCLUDES $SELFTEST_DEF" \
   --build-property "compiler.c.extra_flags=$INCLUDES $SELFTEST_DEF" \
+  ${PART_HOOK:+--build-property "$PART_HOOK"} \
   --build-path "$BUILDPATH" \
   "$SKETCHDIR"
 

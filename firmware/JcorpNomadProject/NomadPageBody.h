@@ -41,9 +41,11 @@ struct NomadPageBody {
   ~NomadPageBody() {
     // a read-only close does no card I/O, but SdFat's handle state is shared with the
     // reads under the lock
-    const bool locked = sdMutex && xSemaphoreTake(sdMutex, pdMS_TO_TICKS(2000)) == pdTRUE;
-    f.close();
-    if (locked) xSemaphoreGive(sdMutex);
+    if (f.isOpen()) {           // not for a body that was in memory all along (BackseatPeople.h)
+      const bool locked = sdMutex && xSemaphoreTake(sdMutex, pdMS_TO_TICKS(2000)) == pdTRUE;
+      f.close();
+      if (locked) xSemaphoreGive(sdMutex);
+    }
     if (blk) heap_caps_free(blk);
   }
 };

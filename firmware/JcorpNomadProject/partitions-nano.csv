@@ -1,0 +1,13 @@
+# The ESP32-P4-NANO's 16 MB, used by build-p4.sh --nano. The core's app3M_fat9M_16MB with
+# 2 MB taken off the end of "ffat" (the interface) for "people" (BackseatPeople.h). All the
+# rest is where it was, so settings and firmware updates carry on. The WIFI6 and S3 builds
+# don't use it: that is why it isn't called partitions.csv, which the core picks up by itself.
+# build-p4.sh reads the interface partition's place and size from here.
+# Name,   Type, SubType,   Offset,   Size,     Flags
+nvs,      data, nvs,       0x9000,   0x5000,
+otadata,  data, ota,       0xe000,   0x2000,
+app0,     app,  ota_0,     0x10000,  0x300000,
+app1,     app,  ota_1,     0x310000, 0x300000,
+ffat,     data, fat,       0x610000, 0x7E0000,
+people,   data, undefined, 0xDF0000, 0x200000,
+coredump, data, coredump,  0xFF0000, 0x10000,

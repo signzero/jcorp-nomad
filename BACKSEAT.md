@@ -34,6 +34,9 @@ cd firmware
 ./build-p4.sh --nano --upload -p /dev/cu.usbmodemXXXX   # flash firmware + interface
 ```
 
+- **The first flash of this version on a NANO must be `--nano --upload`, by cable.** It has a new
+  flash layout (`partitions-nano.csv`: 2 MB for people and progress, taken from the interface).
+  `--ui-only` and updates over Wi-Fi come after that.
 - `--nano` is needed for the NANO; plain `./build-p4.sh` builds for the WIFI6 board.
 - The port is autodetected from `/dev/cu.usbmodem*`, `/dev/cu.usbserial*` and
   `/dev/cu.wchusbserial*` when `-p` is not given.

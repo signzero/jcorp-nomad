@@ -1,7 +1,7 @@
 // NomadUI.h - the web interface served out of flash instead of off the card.
 //
 // The P4 board has 32 MB of flash, which leaves a 6.75 MB LittleFS partition next to a
-// 13 MB app (the NANO uses the 9.9 MB ffat partition of the 16 MB layout). The interface
+// 13 MB app (the NANO has 7.9 MB, partitions-nano.csv). The interface
 // held in flash is about 2.9 MB.
 //
 // With the interface in flash, firmware and interface can't disagree, and a card that is

@@ -8,6 +8,8 @@
 
 #include <LittleFS.h>
 #include <esp_heap_caps.h>
+#include <esp_littlefs.h>
+#include <esp_partition.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -32,6 +34,7 @@ bool nomadUiIsInterfacePath(const String &path) {
   if (!path.startsWith("/")) return false;
   // The vendored browser libraries: pdf.worker, jszip, pako, the xz decoder.
   if (path.startsWith("/assets/")) return true;
+  if (path.startsWith("/app/")) return true;   // the Backseat app's scripts and styles
 
   // Otherwise only root-level files, so /Movies/Foo/index.html is never mistaken for ours.
   if (path.indexOf('/', 1) != -1) return false;
@@ -137,8 +140,35 @@ bool nomadUiShadows(const String &path) {
   return indexHas(s_lowerIndex, key);
 }
 
+#if defined(NOMAD_BOARD_P4_NANO)
+// partitions-nano.csv made the NANO's interface partition smaller. An interface image from
+// before that, still in flash behind the new table (firmware flashed without its interface,
+// or the cable pulled between the two), is bigger than its partition, and LittleFS.begin()
+// then stops the board: it mounts with grow_on_mount, and littlefs asserts when asked to
+// shrink. Mount it once without growing; if it doesn't fit, take its superblocks away, so
+// begin() makes an empty one and the card serves the interface until the image is flashed.
+static void dropOversizedImage() {
+  const esp_partition_t *part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, NOMAD_UI_PART_LABEL);
+  if (!part) return;
+  esp_vfs_littlefs_conf_t conf = {};
+  conf.base_path = "/uiflash";
+  conf.partition_label = NOMAD_UI_PART_LABEL;
+  if (esp_vfs_littlefs_register(&conf) != ESP_OK) return;   // no image at all: begin() formats
+  size_t total = 0, used = 0;
+  const bool known = esp_littlefs_info(NOMAD_UI_PART_LABEL, &total, &used) == ESP_OK;
+  esp_vfs_littlefs_unregister(NOMAD_UI_PART_LABEL);
+  if (!known || total <= part->size) return;
+  log_w("NomadUI: the interface in flash was made for a bigger partition (%u, now %u bytes): flash it again with build-p4.sh --nano --ui-only",
+        (unsigned)total, (unsigned)part->size);
+  esp_partition_erase_range(part, 0, 2 * part->erase_size);
+}
+#endif
+
 bool nomadUiBegin() {
   if (s_mounted) return true;
+#if defined(NOMAD_BOARD_P4_NANO)
+  dropOversizedImage();
+#endif
   // formatOnFail: a fresh board has an empty partition, and formatting it is the only way
   // to get a usable filesystem. Nothing here can be lost, the card is the source.
   if (!LittleFS.begin(true, "/uiflash", 20, NOMAD_UI_PART_LABEL)) {
@@ -390,6 +420,7 @@ static void uiSyncTask(void *) {
   // The whole assets tree, subdirectories included. It isn't flat (leaflet ships as
   // assets/leaflet/ with its own images/).
   copyTree("/assets", 0, files, failed, bytes);
+  if (SD_MMC.exists("/app.html") && SD_MMC.exists("/app")) copyTree("/app", 0, files, failed, bytes);
 
   if (failed || !LittleFS.exists("/index.html")) {
     webLogf("error", "[UIFLASH] sync incomplete: %u files copied, %u failed. The card keeps serving the interface.",

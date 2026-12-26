@@ -450,4 +450,23 @@
 #define NOMAD_PF_START_KB 128
 #endif
 
+// ---- Section 9: the app --------------------------------------------------------------
+//
+// The Backseat app is one page, /app.html, in the interface image (docs/backseat-app.md).
+
+// 1 = people, their places in films and My list are kept on the board: /api/people,
+// /api/progress and /api/list, in a flash partition of their own (BackseatPeople.h). The
+// partition comes with build-p4.sh --nano; without it the routes answer 503. Memory: about
+// 14 KB of PSRAM a person plus the paths. No task, no internal RAM. Upstream: 0.
+#ifndef BACKSEAT_PEOPLE
+#define BACKSEAT_PEOPLE BACKSEAT
+#endif
+
+// 1 = "/", "/menu", the captive-portal probes and unknown addresses lead to /app.html when
+// the interface in flash has it. Without it, and at 0, they answer as upstream does. The old
+// pages stay under their own names (/menu.html, /admin.html).
+#ifndef BACKSEAT_APP_START
+#define BACKSEAT_APP_START BACKSEAT
+#endif
+
 #endif  // BACKSEAT_CONFIG_H

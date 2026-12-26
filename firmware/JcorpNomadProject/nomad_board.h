@@ -122,7 +122,7 @@
   #define NOMAD_HAS_FLASH_UI    1   // LittleFS partition holds the web UI
   // Which partition that is, by label. The NANO has half the flash, and no stock 16 MB
   // layout has a big "spiffs" partition without also dragging in a speech model the upload
-  // step insists on flashing. So the NANO uses the 9.9 MB "ffat" partition. LittleFS works
+  // step insists on flashing. So the NANO uses the "ffat" partition (7.9 MB, partitions-nano.csv). LittleFS works
   // there because esp_littlefs finds a labelled partition with SUBTYPE_ANY and never checks
   // that the subtype says fat.
   #if defined(NOMAD_BOARD_P4_NANO) && NOMAD_BOARD_P4_NANO

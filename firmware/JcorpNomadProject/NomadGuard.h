@@ -162,6 +162,7 @@ static inline bool hasShortNameAlias(const String &p) {
 static inline bool isInterfacePath(const String &p) {
   const String c = canonicalPath(p);
   if (c == "/assets" || c.startsWith("/assets/")) return true;
+  if (c == "/app" || c.startsWith("/app/")) return true;         // the Backseat app
   if (c == "/emulatorjs" || c.startsWith("/emulatorjs/")) return true;
   if (c.length() < 2 || c.indexOf('/', 1) >= 0) return false;   // not at the root
   // a root entry with an extension is a file the interface ships. Root folders

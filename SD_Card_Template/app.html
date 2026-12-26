@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Backseat</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#121113">
+<meta name="format-detection" content="telephone=no">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Backseat">
+<link rel="apple-touch-icon" href="/app/icon.png">
+<link rel="icon" type="image/png" href="/app/icon.png">
+<link rel="stylesheet" href="/app/app.css">
+<link rel="stylesheet" href="/app/player.css">
+<link rel="modulepreload" href="/app/store.js">
+<link rel="modulepreload" href="/app/player.js">
+<link rel="modulepreload" href="/app/library.js">
+<link rel="modulepreload" href="/app/screens.js">
+<link rel="modulepreload" href="/app/screens-art.js">
+<link rel="modulepreload" href="/app/faces.js">
+<script type="module" src="/app/main.js"></script>
+</head>
+<body>
+<div id="boot" role="status" aria-label="Loading"><svg viewBox="0 0 26 26" width="64" height="64" aria-hidden="true"><rect width="26" height="26" rx="8" fill="#ff6426"/><path d="M7 6v9q0 4 4 4h8" fill="none" stroke="#fff" stroke-width="3.6" stroke-linecap="round"/><path d="M13 7.5v7l5.5-3.5z" fill="#fff"/></svg></div>
+<div id="who" class="pad" hidden></div>
+<div id="app" hidden>
+  <header class="pad"><div><span class="brand"><svg viewBox="0 0 26 26" aria-hidden="true"><rect width="26" height="26" rx="8" fill="#ff6426"/><path d="M7 6v9q0 4 4 4h8" fill="none" stroke="#fff" stroke-width="3.6" stroke-linecap="round"/><path d="M13 7.5v7l5.5-3.5z" fill="#fff"/></svg><span>Backseat</span></span><span class="use" role="status"></span><button class="me" data-go="/who"></button></div></header>
+  <nav aria-label="Main"></nav>
+  <main id="main"></main>
+</div>
+<div id="player" hidden></div>
+<div id="toast" role="status" hidden></div>
+<noscript><p style="padding:24px">Backseat needs JavaScript. Turn it on in Settings, Safari, Advanced.</p></noscript>
+</body>
+</html>

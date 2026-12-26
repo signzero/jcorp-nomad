@@ -6069,6 +6069,7 @@ String getMimeType(const String &path) {
   if (path.endsWith(".webp")) return "image/webp";
   if (path.endsWith(".ico"))  return "image/x-icon";
   if (path.endsWith(".m3u8")) return "application/vnd.apple.mpegurl";
+  if (path.endsWith(".vtt"))  return "text/vtt";
   if (path.endsWith(".ndjson")) return "application/x-ndjson";
   return "application/octet-stream"; // fallback safe binary
 }
@@ -6260,7 +6261,32 @@ static bool nomadOnlyGzSibling(const String &path) {
 // appleindex.html). no-cache: a cached copy of the portal page is how phones keep showing a
 // stale landing screen. With NOMAD_UI_GZIP it goes the way every page does (gzip when the
 // request takes it, an ETag, a 304); otherwise as upstream sends it.
+#if BACKSEAT_APP_START
+// Backseat: every way in leads to the app, if the interface in flash has it. A redirect and
+// not the page itself, because its scripts are named relative to it, and because what it
+// keeps on the phone belongs to one address: a probe comes in under somebody else's name
+// (captive.apple.com), so that one is sent to our own.
+static bool sendAppStart(AsyncWebServerRequest *request) {
+    if (!nomadUiHas("/app.html")) return false;
+    String host = request->host();
+    const int colon = host.indexOf(':');
+    if (colon >= 0) host.remove(colon);
+    IPAddress ip;
+    const bool ours = ip.fromString(host) || host.equalsIgnoreCase(UNICAST_HOSTNAME) ||
+                      host.equalsIgnoreCase(String(MDNS_HOSTNAME) + ".local");
+    AsyncWebServerResponse *r = request->beginResponse(302);
+    if (!r) return false;
+    r->addHeader("Location", ours ? String("/app.html") : absURL("/app.html"));
+    r->addHeader("Cache-Control", "no-store");
+    request->send(r);
+    return true;
+}
+#else
+static bool sendAppStart(AsyncWebServerRequest *) { return false; }
+#endif
+
 static void sendUiLanding(AsyncWebServerRequest *request, const char *page) {
+    if (sendAppStart(request)) return;
 #if NOMAD_UI_GZIP
     sendSdFile(request, page, "text/html", "no-cache");
 #else
@@ -6290,6 +6316,7 @@ void serveProtectedFile(AsyncWebServerRequest *request, const String& filePath) 
 #include "NomadFirmware.h"   // new firmware over the air or from a file, checked, with a way back
 #include "NomadSupport.h"    // safe mode after repeated crashes, and the support file's build/crash part
 #include "BackseatStability.h"   // Backseat: watchdogs, self-healing, /health, /logs
+#include "BackseatPeople.h"      // Backseat: people, progress and My list, kept in flash
 #include "NomadParty.h"      // watch together: a host, a code, everyone at the same moment, and voting
 #include "NomadZimServe.h"  // archive pages served from the ZIM by Nomad, for phones without a service worker
 #include "NomadChat.h"      // the chat page's messages: numbered as they arrive, kept in PSRAM, logged to /.chat
@@ -6780,6 +6807,8 @@ if (nomadUiBegin()) {
                   nomadUiActive() ? "served from flash" : "still served from the card",
                   nomadUiVersion()[0] ? nomadUiVersion() : "unknown - not a shipped image");
 }
+
+bsPeopleBegin();   // Backseat: who watches and where they are, from their own partition
 
 if (sdOk) {
     Serial.println("SD Card initialized successfully!");
@@ -7383,6 +7412,10 @@ nomadFsSelfTest();   // test builds only, see the function
       }
     }
     server.on("/listfiles", HTTP_GET, handleListFiles);
+    // Backseat: /menu is the app. Before the pages below, the first route that matches wins.
+    if (BACKSEAT_APP_START) server.on("/menu", HTTP_GET, [](AsyncWebServerRequest *request) {
+      if (!sendAppStart(request)) serveProtectedFile(request, "/menu.html");
+    });
     // Protected HTML page routes, both as "/name.html" and as a short "/name" alias.
     {
       static const struct { const char* alias; const char* file; } kPageRoutes[] = {
@@ -7434,6 +7467,15 @@ nomadFsSelfTest();   // test builds only, see the function
             return;
         }
         
+#if BACKSEAT
+        // An API address nothing answers to is a 404, not the start page with a 200: the app
+        // has to tell "no such thing here" from an answer.
+        if (url.startsWith("/api/")) {
+            request->send(404, "application/json", "{\"error\":\"not found\"}");
+            return;
+        }
+#endif
+
         // Direct links to big, seeked files go to the ranged handler: books, archives,
         // audio and video (DLNA and external players link straight to them), anything
         // asked for by byte range, and the map packs (a map reads one .pmtiles or
@@ -7448,8 +7490,11 @@ nomadFsSelfTest();   // test builds only, see the function
 
         String routeLower = url;
         routeLower.toLowerCase();
+        // a playlist or its subtitles are small and always sent whole, with their type,
+        // whatever range is asked for
+        const bool playlist = BACKSEAT && (routeLower.endsWith(".m3u8") || routeLower.endsWith(".vtt"));
         if (url.startsWith("/Books/") || url.startsWith("/Archive/") ||
-            isTimedMediaExtension(routeLower) || request->hasHeader("Range") ||
+            isTimedMediaExtension(routeLower) || (request->hasHeader("Range") && !playlist) ||
             routeLower.endsWith(".pmtiles") || (url.startsWith("/Maps/") && routeLower.endsWith(".bin"))) {
             handleRangeRequest(request);
             return;
@@ -7488,7 +7533,12 @@ nomadFsSelfTest();   // test builds only, see the function
             // same rule as serveProtectedFile: pages revalidate every time. The
             // emulator cores (big, never edited on the card) and the two user buckets
             // can sit in the browser cache for a day.
-            const char *cc = (mime == "text/html") ? "no-cache"
+            // Backseat: the app's scripts import each other by plain name, and a playlist or
+            // the titles' facts (backseat.json) can be remade on the card: those ask every
+            // time too, and get a 304.
+            const bool ask = BACKSEAT && (playlist || filePath.startsWith("/app/") ||
+                                          ((filePath.startsWith("/Movies/") || filePath.startsWith("/Shows/")) && routeLower.endsWith(".json")));
+            const char *cc = (mime == "text/html" || ask) ? "no-cache"
                            : (userBucket || filePath.startsWith("/EmulatorJS/")) ? "public, max-age=86400"
                            : "public, max-age=600";
             sendSdFile(request, filePath, mime, cc);
@@ -9298,6 +9348,7 @@ attachInterrupt(NOMAD_BOOT_BUTTON_PIN, [](){
   nomadFirmwareRegister(server);
   nomadSupportRegister(server);
   bsStabilityRegister(server);   // Backseat: /health, /logs, the supervisor
+  bsPeopleRegister(server);      // Backseat: /api/people, /api/progress, /api/list
 #if NOMAD_FEAT_PARTY
   nomadPartyRegister(server);
 #endif
@@ -9498,6 +9549,7 @@ void loop() {
     nomadFirmwareTick();
     nomadSafeTick();
     nomadUsageTick();
+    bsPeopleTick();        // Backseat: places and lists into flash, one short step a pass
     if (g_enterFlashMode) {
       g_enterFlashMode = false;
       // paint the notice on the screen already up, no re-init. the ST7789 keeps its
