@@ -23,6 +23,7 @@ with open(BATCH + "/list.json") as f:
     LIST = json.load(f)
 VIDEO = (".mkv", ".mp4", ".m4v", ".avi", ".ts", ".mov", ".webm")
 QUALITY = re.compile(r"[ .\[(_-]+(WEB|WEBDL|WEB-DL|WEBRip|Blu-?ray|BDRip|BRRip|HDTV|SDTV|DVD|DVDRip|HDRip|PROPER|REPACK|\d{3,4}p)\b.*$", re.I)
+PLAIN = str.maketrans("\u2018\u2019\u2013\u2014", "''--", "\u201c\u201d\u2026")     # keep names plain for the board
 say_lock = threading.Lock()
 
 
@@ -77,7 +78,7 @@ def scan():
                 title = re.sub(r"\s+", " ", re.sub(r'[?"*<>|:\\]', "", title)).strip(" -")
                 card = "Shows/%s/Season %d/%s S%02dE%02d%s %s" % (show, season, show, season, ep, more.upper(), title)
                 card = card.strip()
-            rows.append((card, path))
+            rows.append((card.translate(PLAIN), path))
         for card, path in sorted(rows):
             # two copies of one episode: the bigger one
             key = re.sub(r"( S\d\dE\d\d\S*).*$", r"\1", card) if show else card
@@ -202,8 +203,9 @@ def main():
     except OSError:
         print("already running")
         return 4
-    tries, active, results, first, idle = {}, {}, {}, True, None
+    tries, active, results, idle = {}, {}, {}, None
     say("started")
+    first = not any(files for _, _, files in os.walk(BATCH + "/card"))      # after a restart the check is done
 
     def work(card, path):
         try:
