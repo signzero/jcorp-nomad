@@ -113,7 +113,11 @@ have_filter() { ffmpeg -hide_banner -filters 2>/dev/null | awk -v f="$1" '$2 == 
 # error: check that the result is as long as its source.
 whole() {
   local want got
-  want=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$1") || return 1
+  # The picture's own length where the source states it: another language's sound can run on
+  # long after the film ends. Capital V leaves out cover pictures.
+  want=$(ffprobe -v error -select_streams V:0 -show_entries stream=duration:stream_tags=DURATION,DURATION-eng -of default=nw=1:nk=1 "$1" |
+    awk -F: 'NF==3 {$0=$1*3600+$2*60+$3} $0+0>0 {print $0+0; exit}')
+  [ -n "$want" ] || want=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$1") || return 1
   got=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$2") || return 1
   awk -v w="$want" -v g="$got" 'BEGIN {exit !(w !~ /^[0-9]/ || g >= w - 5 - w * 0.01)}' && return 0
   echo "cut short: $got of $want seconds. Is the drive with the originals still there?" >&2
