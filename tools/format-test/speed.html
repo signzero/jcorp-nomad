@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Wi-Fi and film start test</title>
+<style>
+  body{margin:0;padding:16px;font:16px/1.4 -apple-system,system-ui,sans-serif;background:#14161a;color:#eee}
+  h1{font-size:21px;margin:0 0 6px}
+  p{margin:0 0 10px}
+  video{width:40%;aspect-ratio:16/9;background:#000;display:block}
+  button{width:100%;margin:10px 0;padding:14px;border:0;border-radius:10px;background:#f28a2e;color:#14161a;font:700 18px system-ui}
+  button:disabled{background:#444;color:#aaa}
+  div.r{padding:6px 0;border-bottom:1px solid #333}
+  div.r b{display:block;font-size:14px;color:#aaa;font-weight:400}
+</style>
+<h1>Wi-Fi and film start test</h1>
+<p id="msg">Tap Start and keep this page open. It takes about 2 minutes.</p>
+<button id="go">Start</button>
+<div id="out"></div>
+<video id="v" muted playsinline></video>
+<script>
+/* Separates the three things that can make a film start slowly: the speed of the Wi-Fi,
+   the wait for each reply, and what the player does with them. Sits beside film.mp4 and
+   film.m3u8. */
+const PLAIN = new URLSearchParams(location.search).get('plain') || '/Movies/FILM.mp4';
+const plainUrl = '/media?file=' + encodeURIComponent(PLAIN);
+const MB = 1048576, LIMIT = 45;
+const $ = id => document.getElementById(id), v = $('v');
+const wait = ms => new Promise(r => setTimeout(r, ms));
+const sec = ms => (ms / 1000).toFixed(1);
+
+function line(label, text) {
+  const d = document.createElement('div'), b = document.createElement('b');
+  d.className = 'r';
+  b.textContent = label;
+  d.append(b, text);
+  $('out').append(d);
+}
+
+// one download: time to the first byte, total, and the slowest second on the way
+async function get(url, from, bytes) {
+  const t0 = performance.now(), stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), LIMIT * 1000);
+  let first = 0, got = 0, last = t0, gap = 0, status = 0;
+  try {
+    const r = await fetch(url, { headers: from === null ? {} : { Range: `bytes=${from}-${from + bytes - 1}` }, cache: 'no-store', signal: stop.signal });
+    status = r.status;
+    const rd = r.body.getReader();
+    for (;;) {
+      const { done, value } = await rd.read();
+      const now = performance.now();
+      if (value) { if (!first) first = now - t0; else gap = Math.max(gap, now - last); got += value.length; last = now; }
+      if (done) break;
+    }
+  } catch (e) { status = status || e.name; }
+  clearTimeout(timer);
+  const ms = performance.now() - t0;
+  return { first, ms, got, gap, status, ok: status === 200 || status === 206 };
+}
+const mbit = (bytes, ms) => (bytes * 8 / ms / 1000).toFixed(1) + ' Mbit/s';
+
+async function film(label, src, type) {
+  const t0 = performance.now(), seen = {};
+  const on = ['loadedmetadata', 'loadeddata', 'canplay', 'playing', 'stalled'];
+  const mark = e => { if (!(e.type in seen)) seen[e.type] = sec(performance.now() - t0); };
+  on.forEach(n => v.addEventListener(n, mark));
+  const s = document.createElement('source');
+  s.src = src; s.type = type;
+  s.onerror = () => { seen.error = 'refused'; };
+  v.replaceChildren(s);
+  v.load();
+  v.play().catch(e => { if (e.name === 'NotAllowedError') seen.error = 'not allowed'; });
+  let at = 0, ahead = '';
+  while (performance.now() - t0 < LIMIT * 1000 && !seen.error) {
+    if (v.currentTime > 0.15) { at = performance.now() - t0; break; }
+    await wait(30);
+  }
+  if (v.buffered.length) ahead = v.buffered.end(v.buffered.length - 1).toFixed(0) + ' s loaded ahead';
+  line(label, `picture ${at ? sec(at) + ' s' : 'never'}; length known ${seen.loadedmetadata || '-'}, first frame ${seen.loadeddata || '-'}, ready ${seen.canplay || '-'}` +
+    (seen.stalled ? `, stalled ${seen.stalled}` : '') + (seen.error ? `, ${seen.error}` : '') + (ahead ? '; ' + ahead : ''));
+  on.forEach(n => v.removeEventListener(n, mark));
+  v.pause(); v.replaceChildren(); v.load();
+  await wait(3000);
+}
+
+$('go').onclick = async () => {
+  $('go').disabled = true;
+  $('out').replaceChildren();
+  const step = t => { $('msg').textContent = t + ' Keep this page open.'; };
+
+  step('Reply times.');
+  const w = [];
+  let bad = 0;
+  for (let i = 0; i < 15; i++) { const r = await get('film.mp4', i * MB, 2); r.ok ? w.push(r.ms) : bad++; }
+  w.sort((a, b) => a - b);
+  line('15 tiny requests', w.length ? `usual ${Math.round(w[w.length >> 1])} ms, worst ${Math.round(w[w.length - 1])} ms, failed ${bad}` : 'all failed');
+
+  step('Playlist.');
+  let r = await get('film.m3u8', null);
+  line('Playlist', `${sec(r.ms)} s, first byte ${Math.round(r.first)} ms, ${Math.round(r.got / 1024)} KB, answer ${r.status}`);
+
+  step('Speed.');
+  r = await get(plainUrl, 300 * MB, 6 * MB);
+  line('One 6 MB piece of film', `${mbit(r.got, r.ms)}, longest pause ${Math.round(r.gap)} ms, answer ${r.status}`);
+
+  let t = performance.now(), sum = 0;
+  bad = 0;
+  for (let i = 0; i < 10; i++) { r = await get('film.mp4', (400 + i / 2) * MB, 400 * 1024); sum += r.got; if (!r.ok) bad++; }
+  line('Ten 400 KB pieces, one by one', `${mbit(sum, performance.now() - t)}, failed ${bad}`);
+
+  t = performance.now();
+  const three = await Promise.all([500, 600, 700].map(m => get(plainUrl, m * MB, 2 * MB)));
+  line('Three 2 MB pieces at once', `${mbit(three.reduce((a, x) => a + x.got, 0), performance.now() - t)} in total, failed ${three.filter(x => !x.ok).length}`);
+
+  step('Films.');
+  await film('Plain MP4 from the start', plainUrl, 'video/mp4');
+  await film('HLS from the start', 'film.m3u8', 'application/vnd.apple.mpegurl');
+  $('msg').textContent = 'Finished. Take a screenshot of this page.';
+  $('go').textContent = 'Run again';
+  $('go').disabled = false;
+};
+</script>
+</html>
