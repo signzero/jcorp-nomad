@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hotspot capacity test</title>
+<style>
+  body{margin:0;padding:16px;font:16px/1.4 -apple-system,system-ui,sans-serif;background:#14161a;color:#eee}
+  h1{font-size:21px;margin:0 0 6px}
+  p{margin:0 0 10px}
+  button{width:100%;margin:10px 0;padding:14px;border:0;border-radius:10px;background:#f28a2e;color:#14161a;font:700 18px system-ui}
+  button:disabled{background:#444;color:#aaa}
+  table{width:100%;border-collapse:collapse}
+  td,th{padding:8px 4px;border-bottom:1px solid #333;text-align:right}
+  td:first-child,th:first-child{text-align:left}
+  th{font-weight:400;font-size:14px;color:#aaa}
+</style>
+<h1>Hotspot capacity test</h1>
+<p id="msg">Tap Start and keep this page open. It takes about a minute.</p>
+<button id="go">Start</button>
+<table><thead><tr><th>Mbit/s in total</th><th>Normal</th><th>Double</th></tr></thead><tbody id="out"></tbody></table>
+<p id="note"></p>
+<script>
+/* Compares the normal send budget with a doubled one, on a bench build. Sits beside
+   film.mp4. The "no card" rows come from memory, so they show the radio alone. */
+const MB = 1048576, LIMIT = 40000;
+const $ = id => document.getElementById(id);
+const json = (url, method) => fetch(url, { method: method || 'GET', cache: 'no-store' }).then(r => { if (!r.ok) throw new Error(url + ' ' + r.status); return r.json(); });
+const budget = (cap, pool) => json(`/bench/stream?cap=${cap}&pool=${pool}`, 'POST');
+
+async function get(url, range) {
+  const stop = new AbortController(), timer = setTimeout(() => stop.abort(), LIMIT);
+  let got = 0, ok = false;
+  try {
+    const r = await fetch(url, { headers: range ? { Range: range } : {}, cache: 'no-store', signal: stop.signal });
+    const rd = r.body.getReader();
+    for (;;) { const { done, value } = await rd.read(); if (done) break; got += value.length; }
+    ok = r.ok;
+  } catch (e) { /* counted as failed */ }
+  clearTimeout(timer);
+  return { got, ok };
+}
+async function together(n, bytes, card, at) {
+  const t = performance.now();
+  const all = await Promise.all(Array.from({ length: n }, (_, i) => {
+    const from = (at + i * 120) * MB;
+    return card ? get('film.mp4?n=' + i, `bytes=${from}-${from + bytes - 1}`) : get(`/bench/blast?bytes=${bytes}&n=${i}`);
+  }));
+  const bad = all.filter(x => !x.ok).length;
+  return (all.reduce((a, x) => a + x.got, 0) * 8 / (performance.now() - t) / 1000).toFixed(1) + (bad ? ` (${bad} failed)` : '');
+}
+const TESTS = [
+  ['One film', 1, 5 * MB, true],
+  ['Three films', 3, 2.5 * MB, true],
+  ['Six films', 6, 1.5 * MB, true],
+  ['Six, no card', 6, 1.5 * MB, false],
+];
+
+$('go').onclick = async () => {
+  $('go').disabled = true;
+  $('out').replaceChildren(); $('note').textContent = '';
+  const rows = TESTS.map(([name]) => { const tr = $('out').insertRow(); [name, '', ''].forEach(x => tr.insertCell().textContent = x); return tr; });
+  const mem = $('out').insertRow(); ['Lowest free memory', '', ''].forEach(x => mem.insertCell().textContent = x);
+  let was;
+  try {
+    const now = (await json('/bench/stats')).tuning;
+    was = [now.mediaSndbuf, now.mediaSndbufPool];
+    for (const [col, set] of [[1, [22976, 68928]], [2, [22976, 137856]]]) {
+      await budget(...set);
+      await json('/bench/stats?reset=1');
+      for (let i = 0; i < TESTS.length; i++) {
+        const [name, n, bytes, card] = TESTS[i];
+        $('msg').textContent = `${col === 1 ? 'Normal' : 'Double'}: ${name}. Keep this page open.`;
+        rows[i].cells[col].textContent = await together(n, bytes, card, 100 + col * 20 + i * 7);
+        await new Promise(r => setTimeout(r, 1000));
+      }
+      mem.cells[col].textContent = Math.round((await json('/bench/stats')).marks.dmaMin / 1024) + ' KB';
+    }
+    $('msg').textContent = 'Finished. Take a screenshot of this page.';
+  } catch (e) { $('msg').textContent = 'Stopped: ' + e.message; }
+  if (was) await budget(...was).then(() => { $('note').textContent = 'Board settings put back.'; }, () => { $('note').textContent = 'Could not put the settings back. Restart the board to do it.'; });
+  $('go').textContent = 'Run again';
+  $('go').disabled = false;
+};
+</script>
+</html>
