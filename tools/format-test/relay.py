@@ -63,12 +63,14 @@ class Relay(socketserver.BaseRequestHandler):
                 return
             out = [answer[0]] + [h for h in answer[1:] if h.split(':')[0].strip().lower() not in DROP] + opt.set
             phone.sendall('\r\n'.join(out).encode('latin1') + b'\r\n\r\n')
-            while body:
+            while True:
                 note = 'phone hung up'
                 phone.sendall(body)
                 sent += len(body)
                 note = 'board broke off'
                 body = board.recv(65536)
+                if not body:
+                    break
             length = next((int(h.split(':')[1]) for h in answer if h.lower().startswith('content-length:')), None)
             note = 'whole' if length in (None, sent) else 'short: %d of %d' % (sent, length)
         except OSError as e:
