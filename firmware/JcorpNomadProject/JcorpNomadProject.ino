@@ -4377,7 +4377,7 @@ void handleRename(AsyncWebServerRequest *request) {
     int firstSlashOld = oldName.indexOf('/', 1);
     if (firstSlashOld > 0) {
         bucketOld = oldName.substring(0, firstSlashOld);
-        if (bucketOld != parentOld) {
+        if (BACKSEAT || bucketOld != parentOld) {   // triggerIndexingIfNeeded() passes over a bucket itself
             Serial.printf("[RENAME] Enqueuing bucket update for old: %s\n", bucketOld.c_str());
             enqueueIndexUpdateForPath(bucketOld);
         }
@@ -4387,7 +4387,7 @@ void handleRename(AsyncWebServerRequest *request) {
     int firstSlashNew = newName.indexOf('/', 1);
     if (firstSlashNew > 0) {
         bucketNew = newName.substring(0, firstSlashNew);
-        if (bucketNew != parentNew && bucketNew != bucketOld) {
+        if ((BACKSEAT || bucketNew != parentNew) && bucketNew != bucketOld) {
             Serial.printf("[RENAME] Enqueuing bucket update for new: %s\n", bucketNew.c_str());
             enqueueIndexUpdateForPath(bucketNew);
         }
@@ -4477,7 +4477,7 @@ void handleDelete(AsyncWebServerRequest *request) {
         int firstSlash = filename.indexOf('/', 1);
         if (firstSlash > 0) {
             bucketRoot = filename.substring(0, firstSlash);
-            if (bucketRoot != parent) {
+            if (BACKSEAT || bucketRoot != parent) {
                 enqueueIndexUpdateForPath(bucketRoot);
             }
         }
@@ -5656,6 +5656,12 @@ void indexWorkerTask(void *param) {
         continue;
       }
 
+#if BACKSEAT
+      // Requests for the same folder within INDEX_REQUEUE_COALESCE_MS of the first are dropped.
+      // Start only after that, or a file that arrived in between is never seen (a film's
+      // playlists come right behind its video).
+      vTaskDelay(pdMS_TO_TICKS(INDEX_REQUEUE_COALESCE_MS));
+#endif
       indexingTasksActive = true;
       Serial.printf("[IndexWorker] Processing queued index request for '%s' -> %s (heap=%u)\n",
                    msg->dir.c_str(), msg->out.c_str(), ESP.getFreeHeap());
@@ -5725,6 +5731,10 @@ void enqueueIndexUpdateForPath(const String &path) {
     return;
   }
 
+#if BACKSEAT
+  // The app reads the whole of /Movies, so a film's own folder changing changes that too
+  if (path.startsWith("/Movies/")) enqueueIndexUpdateForPath("/Movies");
+#endif
   String targetPath = indexTargetForPath(path);
   if (targetPath != path) {
     Serial.printf("[Index] Redirecting '%s' -> '%s' (bucket index is recursive)\n",

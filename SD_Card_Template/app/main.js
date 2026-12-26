@@ -446,7 +446,7 @@ const wake = () => { if (!document.hidden && Date.now() - checked > 60000) check
 document.addEventListener('visibilitychange', wake);
 addEventListener('pageshow', e => { if (e.persisted) { wake(); changed(); } });
 addEventListener('online', () => check());
-setInterval(() => { if (!document.hidden && !playing && store.who) store.refresh(); }, 60000);   // places from other devices
+setInterval(() => { if (document.hidden || playing) return; if (store.who) store.refresh(); if (Date.now() - checked > 180000) check(); }, 60000);   // places from other devices, titles just added
 
 history.scrollRestoration = 'manual';
 openBox();

@@ -148,6 +148,9 @@ for bucket in ("/Movies", "/Shows"):
     if code == 202:
         ok(bucket + " index is still being built", True)
         continue
+    if code == 404:
+        ok(bucket + " isn't on this card", True)
+        continue
     text = text if isinstance(text, bytes) else json.dumps(text).encode()
     rows = [json.loads(l) for l in text.decode().splitlines()]
     ok(bucket + " header", code == 200 and rows[0].get("_type") == "dir" and rows[0].get("count") == len(rows) - 1, rows[0])

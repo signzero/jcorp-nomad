@@ -13,7 +13,9 @@
 #
 # Films are H.265, which plays on Apple devices from 2017 on. CODEC=h264 makes files that
 # play on everything, about a third bigger for the same picture.
-# HW=1 uses the Mac's hardware encoder: much faster, lower quality at the same size.
+# PRESET=medium takes a third longer than the default for H.265, faster, and looks the same.
+# HW=1 uses the Mac's hardware encoder: six times faster, but fast scenes go blocky and key
+# frames come more often than asked. Not for films people will watch.
 # Existing results are skipped, so a stopped batch can be started again.
 #
 # Subtitles: encode saves English ones as film.en.vtt, from film.en.srt or film.srt beside
@@ -64,7 +66,7 @@ from_srt() {
 # the .srt or .vtt a person put beside a film, English first
 beside() {
   local base=${1%.*} e
-  for e in en.srt en.vtt eng.srt english.srt srt vtt en.sdh.srt en.cc.srt; do
+  for e in en.srt en.vtt eng.srt english.srt srt vtt en.sdh.srt en.cc.srt en.hi.srt; do
     [ -s "$base.$e" ] && { printf '%s\n' "$base.$e"; return 0; }
   done
   return 1
@@ -141,12 +143,12 @@ encode() {
     ffmpeg -nostdin -v error -stats -y -i "$in" "${common[@]}" -c:v "$hw" "${finish[@]}" "$tmp"
   else
     work=$(mktemp -d) || return 1
-    local soft=(-c:v libx264 -preset medium -g 60 -sc_threshold 0 -passlogfile "$work/pass")
+    local soft=(-c:v libx264 -preset "${PRESET:-medium}" -g 60 -sc_threshold 0 -passlogfile "$work/pass")
     local one=(-pass 1) two=(-pass 2)
     if [ "$CODEC" = h265 ]; then
       # closed groups, so every piece can be played without the one before it
       local x265="log-level=error:keyint=60:scenecut=0:open-gop=0:stats=$work/pass"
-      soft=(-c:v libx265 -preset medium -forced-idr 1)
+      soft=(-c:v libx265 -preset "${PRESET:-faster}" -forced-idr 1)
       one=(-x265-params "$x265:pass=1") two=(-x265-params "$x265:pass=2")
     fi
     ffmpeg -nostdin -v error -stats -y -i "$in" "${common[@]}" "${soft[@]}" "${one[@]}" -an -f null /dev/null &&

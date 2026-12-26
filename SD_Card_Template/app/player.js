@@ -151,6 +151,7 @@ function startItem(index, from) {
   $.menu.hidden = true;
   v.src = it.src;
   run();
+  if (it.path && /^\/media\?/.test(it.src)) better(it);
   subsStart();
   mediaInfo();
   paint();
@@ -417,6 +418,21 @@ async function probe() {
   me.fine = 0;
   trouble(status ? 'The server is busy. Trying again.' : GONE);
   if (status === 503 && P.retryAt) P.retryAt = Math.min(P.retryAt, now() + 3000);
+}
+
+/* The list on this phone can be older than the card: a film kept there as a plain file may
+   have been remade for streaming since, and only that version starts quickly. */
+async function better(it) {
+  const u = it.path.split('/').map(encodeURIComponent).join('/').replace(/\.\w+$/, '.m3u8');
+  const stop = new AbortController(), timer = setTimeout(() => stop.abort(), 5000);
+  let there = false;
+  try { const r = await fetch(u, { cache: 'no-store', signal: stop.signal }); there = r.ok && (await r.text()).startsWith('#EXTM3U'); } catch (e) { /* stay with what we have */ }
+  clearTimeout(timer);
+  if (!there || !P || P.it !== it || P.moved) return;
+  it.src = u;
+  P.dead = false; P.retryAt = P.probing = P.tries = P.fine = 0;
+  say('');
+  reload();
 }
 
 function reload() {
