@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Backseat progress</title>
+<style>
+/* Same look as the Backseat app: near-black, flat, no blur. Colour only marks a stage, and
+   every stage is also named in words. */
+:root{color-scheme:dark;--bg:#121113;--s1:#1c1b1e;--s2:#323035;--line:#ffffff1c;--ink:#f6f4f1;--dim:#aaa5a0;
+  --convert:#d95926;--copy:#3987e5;--card:#199e70;--bad:#ff7a7a}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+main{max-width:1040px;margin:0 auto;padding:32px 20px 64px}
+h1,h2,p,ul{margin:0;padding:0}ul{list-style:none}
+h1{font-size:30px;line-height:1.2;letter-spacing:-.01em;text-wrap:balance}
+#sub{color:var(--dim);margin-top:6px}
+.bar{display:flex;gap:2px;height:14px;margin:24px 0 12px}
+.bar i{display:block;border-radius:3px;min-width:4px;transition:flex-grow .4s}
+.bar i:first-child{border-radius:7px 3px 3px 7px}.bar i:last-child{border-radius:3px 7px 7px 3px}.bar i:only-child{border-radius:7px}
+.card{background:var(--card)}.copying{background:var(--copy)}.converting{background:var(--convert)}.waiting{background:var(--s2)}
+.key{display:flex;flex-wrap:wrap;gap:6px 22px;color:var(--dim);font-size:14px}
+.key b{color:var(--ink);font-variant-numeric:tabular-nums}
+.key i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:7px}
+section{margin-top:36px}
+h2{font-size:18px;margin-bottom:12px;display:flex;justify-content:space-between;align-items:baseline;gap:16px}
+h2 small{font-weight:400;font-size:14px;color:var(--dim)}
+.job{background:var(--s1);border-radius:14px;padding:16px 18px}.job+.job{margin-top:10px}
+.top{display:flex;justify-content:space-between;gap:16px;align-items:baseline}
+.name{font-weight:600;overflow-wrap:anywhere}.more{color:var(--dim);font-size:14px;overflow-wrap:anywhere}
+.pct{font-size:22px;font-weight:600;font-variant-numeric:tabular-nums}
+.track{height:8px;border-radius:4px;background:var(--s2);margin:12px 0 10px;overflow:hidden}
+.track i{display:block;height:100%;border-radius:4px;transition:width .6s linear}
+.facts{display:flex;justify-content:space-between;flex-wrap:wrap;gap:2px 16px;color:var(--dim);font-size:14px;font-variant-numeric:tabular-nums}
+.none{color:var(--dim);background:var(--s1);border-radius:14px;padding:16px 18px}
+.side{flex:none;color:var(--dim);font-size:14px;white-space:nowrap;font-variant-numeric:tabular-nums;text-align:right}
+.bad{color:var(--bad)}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:24px 28px;align-items:start}
+h3{font-size:15px;font-weight:600;margin:0 0 10px;display:flex;justify-content:space-between;gap:12px;align-items:baseline}
+h3 small{font-weight:400;font-size:14px;color:var(--dim);font-variant-numeric:tabular-nums;text-align:right}
+details{border-top:1px solid var(--line)}
+.row{display:flex;justify-content:space-between;gap:16px;align-items:baseline;padding:11px 2px}
+.list>.row{border-top:1px solid var(--line)}.list>:first-child{border-top:0}
+summary{cursor:pointer;list-style:none}summary::-webkit-details-marker{display:none}
+summary .more::after{content:" ▸";color:var(--dim)}[open]>summary .more::after{content:" ▾"}
+summary:focus-visible{outline:3px solid #fff;outline-offset:2px;border-radius:6px}
+details .in{padding:0 2px 10px 14px}details .in .row{padding:5px 0;color:var(--dim);font-size:14px}
+@media(max-width:520px){h1{font-size:24px}main{padding-top:22px}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style></head><body><main>
+<h1 id="head" aria-live="polite">Loading</h1><p id="sub"></p>
+<div class="bar" id="bar" role="img"></div><div class="key" id="key"></div>
+<section><h2>Converting now</h2><div class="two" id="converting"></div></section>
+<section><h2>Copying to the card <small id="free"></small></h2><div id="copying"></div></section>
+<section><h2>Backlog</h2><div class="two" id="backlog"></div></section>
+<section><h2>On the card</h2><div class="list" id="done"></div></section>
+</main><script>
+const $ = id => document.getElementById(id);
+function el(tag, cls, ...kids){ const e = document.createElement(tag); if (cls) e.className = cls; e.append(...kids.filter(k => k != null && k !== '')); return e }
+const plural = (n, w) => n + ' ' + w + (n === 1 ? '' : 's');
+const sum = (a, f) => a.reduce((t, x) => t + f(x), 0);
+function took(s){
+  const m = Math.max(1, Math.round(s / 60));
+  if (m < 60) return m + ' min';
+  return Math.floor(m / 60) + ' h' + (m % 60 ? ' ' + m % 60 + ' min' : '');
+}
+function clock(t){
+  const d = new Date(t * 1000), time = d.toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
+  return d.toDateString() === new Date().toDateString() ? time : d.toLocaleDateString([], {weekday: 'short'}) + ' ' + time;
+}
+const size = b => b >= 1e9 ? (b / 1e9).toFixed(1) + ' GB' : Math.round(b / 1e6) + ' MB';
+const long = i => i.length || i.guess;
+const name = (title, more) => el('div', '', el('div', 'name', title), more ? el('div', 'more', more) : null);
+
+function job(i, part, colour, left, right){
+  const known = part != null, pct = known ? Math.floor(part * 100) : 0;
+  const fill = el('i', colour); fill.style.width = pct + '%';
+  const track = el('div', 'track', fill);
+  track.setAttribute('role', 'progressbar'); track.setAttribute('aria-label', i.title + ' ' + i.more);
+  if (known) track.setAttribute('aria-valuenow', pct);
+  return el('div', 'job', el('div', 'top', name(i.title, i.more), known ? el('div', 'pct', pct + '%') : null), track,
+    el('div', 'facts', el('span', '', left), el('span', '', right)));
+}
+
+// Episodes of one season share a line that opens; films have their own.
+const open = new Set();
+function list(where, items, side, total){
+  const groups = new Map();
+  for (const i of items){
+    const k = i.season == null || i.state === 'failed' ? i.id : i.title + '/' + i.season;
+    groups.set(k, [...(groups.get(k) || []), i]);
+  }
+  return [...groups].map(([k, g]) => {
+    if (g.length === 1) return el('div', 'row', name(g[0].title, g[0].more), side(g[0]));
+    g.sort((a, b) => a.episode - b.episode);
+    const key = where + k, d = el('details', '',
+      el('summary', 'row', name(g[0].title, 'Season ' + g[0].season + ', ' + g.length + ' episodes'), total(g)),
+      el('div', 'in', ...g.map(i => el('div', 'row', el('span', '', i.more.replace(/^Season \d+, e/, 'E')), side(i)))));
+    d.open = open.has(key);
+    d.addEventListener('toggle', () => d.open ? open.add(key) : open.delete(key));
+    return d;
+  });
+}
+const note = (text, cls) => el('div', 'side' + (cls ? ' ' + cls : ''), text);
+const waitSide = i => i.state === 'failed' ? note('⚠ Failed ' + (i.tries > 1 ? i.tries + ' times' : 'once'), 'bad')
+  : note(i.note || (i.length ? '' : 'about ') + took(long(i)));
+const waitTotal = g => note((g.every(i => i.length) ? '' : 'about ') + took(sum(g, long)));
+const sizeSide = i => note(size(i.size)), sizeTotal = g => note(size(sum(g, i => i.size)));
+
+const drawn = {};
+function put(id, data, make){                   // only what changed, so an open list or a tap isn't lost
+  const now = JSON.stringify(data);
+  if (drawn[id] !== now){ drawn[id] = now; $(id).replaceChildren(...make()) }
+}
+const away = c => c.seen ? 'Not answering since ' + clock(c.seen) : 'Not answering';
+
+function draw(s){
+  const of = (...st) => s.items.filter(i => st.includes(i.state));
+  const conv = of('converting'), copy = of('copying'), fetching = of('fetching'), ready = of('ready'), wait = of('waiting', 'failed'), done = of('card');
+  const all = s.items.length, b = s.board, moving = copy.length + fetching.length + ready.length;
+
+  let head, sub = '';
+  if (!all) { head = 'Nothing queued'; sub = 'Films and episodes appear here once a batch is set up.'; }
+  else if (done.length === all) head = 'All ' + plural(all, 'title') + ' on the card';
+  else {
+    head = done.length + ' of ' + plural(all, 'title') + ' on the card';
+    const gone = s.computers.filter(c => c.away);
+    if (gone.length) sub = 'The ' + gone.map(c => c.name).join(' and the ') + ' isn’t answering, so its numbers may be old.';
+    else if (!conv.length && !moving) sub = 'Nothing is converting right now.';
+    else if (s.left) sub = 'Everything should be on the card in about ' + took(s.left) + ', around ' + clock(s.now + s.left) + '.';
+    if (b.free != null && s.need > b.free) sub += ' It won’t all fit: about ' + size(s.need) + ' to come, ' + size(b.free) + ' free.';
+  }
+  $('head').textContent = head; $('sub').textContent = sub;
+
+  const groups = [['card', 'On the card', done.length], ['copying', 'Copying or ready to copy', moving],
+    ['converting', 'Converting', conv.length], ['waiting', 'Waiting', wait.length]];
+  put('bar', groups, () => groups.filter(g => g[2]).map(g => { const i = el('i', g[0]); i.style.flex = g[2] + ' 0 0'; i.title = g[1] + ': ' + g[2]; return i }));
+  $('bar').setAttribute('aria-label', groups.map(g => g[1] + ' ' + g[2]).join(', '));
+  put('key', groups, () => groups.map(g => el('span', '', el('i', g[0]), g[1] + ' ', el('b', '', String(g[2])))));
+
+  // one column a computer
+  put('converting', [conv, s.computers, wait.length], () => s.computers.map(c => {
+    const mine = conv.filter(i => i.computer === c.name), rest = wait.filter(i => i.computer === c.name).length;
+    const jobs = mine.map(i => {
+      let left = i.phase === 'finishing' ? 'Finishing: subtitles and packing' : i.phase === 'starting' ? 'Starting'
+        : (i.passes > 1 ? 'Pass ' + i.pass + ' of ' + i.passes + ', ' : '') + (i.speed ? i.speed.toFixed(1) + '× real time' : '');
+      return job(i, i.part, 'converting', left, i.phase === 'converting' && i.left != null ? took(i.left) + ' left' : i.part == null ? 'Length not known yet' : '');
+    });
+    return el('div', '', el('h3', '', c.name, el('small', '', c.away ? '' : c.left && mine.length ? 'List done in about ' + took(c.left) : '')),
+      ...(jobs.length ? jobs : [el('div', 'none', c.away ? away(c) : rest ? 'Nothing is converting right now.' : 'Finished its list.')]));
+  }));
+
+  $('free').textContent = b.free != null ? size(b.free) + ' free' : '';
+  const trouble = !b.asked ? '' : b.error === 'away' ? 'The media server isn’t answering. It may be restarting or unplugged.'
+    : b.error === 'sign-in' ? 'The media server now asks for a password, so I can’t see how far copying is.' : '';
+  put('copying', [copy, fetching, ready, trouble], () => {
+    const rows = copy.map(i => i.have == null ? job(i, null, 'copying', 'Copying', size(i.size))
+      : job(i, i.have / i.size, 'copying', size(i.have) + ' of ' + size(i.size),
+        !i.going ? 'Paused' : i.rate > 0 ? (i.rate / 1e6).toFixed(1) + ' MB/s, ' + took((i.size - i.have) / i.rate) + ' left' : ''));
+    rows.push(...fetching.map(i => job(i, i.have / i.size, 'copying', 'Moving from the ' + i.computer + ' first', size(i.have) + ' of ' + size(i.size))));
+    if (trouble) rows.unshift(el('div', 'none', trouble));
+    if (!rows.length) rows.push(el('div', 'none', 'Nothing is copying right now.'));
+    if (ready.length) rows.push(el('div', 'list', ...list('r', ready,
+      i => note('Ready to copy, ' + size(i.size)), g => note(g.length + ' ready to copy, ' + size(sum(g, i => i.size))))));
+    return rows;
+  });
+
+  put('backlog', [wait, s.computers.map(c => c.name)], () => s.computers.map(c => {
+    const mine = wait.filter(i => i.computer === c.name).sort((x, y) => (y.state === 'failed') - (x.state === 'failed'));
+    return el('div', '', el('h3', '', c.name, el('small', '', mine.length ? plural(mine.length, 'title') + ', ' + waitTotal(mine).textContent + ' of video' : '')),
+      el('div', 'list', ...(mine.length ? list('w' + c.name, mine, waitSide, waitTotal) : [el('div', 'none', 'Nothing waiting.')])));
+  }));
+
+  done.sort((x, y) => (y.when || 0) - (x.when || 0));
+  put('done', done, () => done.length ? list('d', done, sizeSide, sizeTotal) : [el('div', 'none', 'Nothing from this queue yet.')]);
+  document.title = done.length + '/' + all + ' on the card' + (conv.length ? ', ' + conv.length + ' converting' : '');
+}
+async function tick(){
+  try {
+    const r = await fetch('/state', {cache: 'no-store'});
+    if (!r.ok) throw 0;
+    draw(await r.json());
+  } catch (e) {
+    $('head').textContent = 'This page has stopped updating';
+    $('sub').textContent = 'Double-click “Open progress” in dev/backseat-media/progress to start it again.';
+    document.title = 'Stopped updating';
+  }
+  setTimeout(tick, 3000);
+}
+tick();
+</script></body></html>
