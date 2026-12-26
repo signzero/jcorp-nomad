@@ -109,6 +109,17 @@ subtitles() {
 
 have_filter() { ffmpeg -hide_banner -filters 2>/dev/null | awk -v f="$1" '$2 == f {ok = 1} END {exit !ok}'; }
 
+# A network drive that drops out looks to ffmpeg like the end of the film, and it reports no
+# error: check that the result is as long as its source.
+whole() {
+  local want got
+  want=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$1") || return 1
+  got=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$2") || return 1
+  awk -v w="$want" -v g="$got" 'BEGIN {exit !(w !~ /^[0-9]/ || g >= w - 5 - w * 0.01)}' && return 0
+  echo "cut short: $got of $want seconds. Is the drive with the originals still there?" >&2
+  return 1
+}
+
 encode() {
   local in=$1 out=$2 tmp="$2.part.mp4" work trc dv colour="" flags=() rank num codec channels rest
   trc=$(ffprobe -v error -select_streams v:0 -show_entries stream=color_transfer -of csv=p=0 "$in" | head -1)
@@ -160,7 +171,7 @@ encode() {
     local rc=$?
     rm -rf "$work"
     [ $rc = 0 ]
-  fi && mv "$tmp" "$out" || { rm -f "$tmp"; return 1; }
+  fi && whole "$in" "$tmp" && mv "$tmp" "$out" || { rm -f "$tmp"; return 1; }
   subtitles "$in" "${out%.mp4}.en.vtt"
 }
 
