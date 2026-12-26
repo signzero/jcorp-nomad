@@ -37,12 +37,25 @@ def say(text):
 
 
 def probe(path):
+    """Length and tracks. The picture's own length where it is stated: another language's sound
+    can run on long after the film ends."""
     r = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
-                        "format=duration:stream=codec_type,codec_name:stream_tags=language", "-of", "json", path],
+                        "format=duration:stream=codec_type,codec_name,duration:stream_disposition=attached_pic:"
+                        "stream_tags=language,DURATION,DURATION-eng", "-of", "json", path],
                        capture_output=True, text=True, timeout=120)
     try:
         j = json.loads(r.stdout or "{}")
-        return float(j["format"]["duration"]), j.get("streams", [])
+        streams = j.get("streams", [])
+        for s in streams:
+            if s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic"):
+                tags = s.get("tags", {})
+                for text in (s.get("duration"), tags.get("DURATION"), tags.get("DURATION-eng")):
+                    parts = [float(x) for x in text.split(":")] if text else []
+                    length = sum(x * 60 ** n for n, x in enumerate(reversed(parts)))
+                    if length > 0:
+                        return length, streams
+                break
+        return float(j["format"]["duration"]), streams
     except (KeyError, ValueError):
         return 0.0, []
 
@@ -135,7 +148,7 @@ def check(card, path):
     out = os.path.join(BATCH, "card", card)
     want, src = probe(path)
     got, streams = probe(out + ".mp4")
-    if abs(want - got) > 5 + want * 0.01:
+    if got < want - 5 - want * 0.01:
         return "length %.0f s, source %.0f s" % (got, want)
     if [s["codec_type"] for s in streams].count("audio") != 1:
         return "no sound track"
