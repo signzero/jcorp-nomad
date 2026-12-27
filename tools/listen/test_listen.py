@@ -3,7 +3,7 @@
 
     python3 tools/listen/test_listen.py
 """
-import http.server, json, os, re, shutil, subprocess, sys, tempfile, threading, time, unittest, urllib.request, zipfile
+import errno, http.server, json, os, re, shutil, subprocess, sys, tempfile, threading, time, unittest, unittest.mock, urllib.request, zipfile
 from urllib.parse import quote
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -157,7 +157,7 @@ class Work(unittest.TestCase):
         self.board.kill()
         self.board.wait()
         self.me.state["podcasts"][0]["checked"] = 0
-        self.assertEqual((self.me.once(), self.me.away, self.me.state["podcasts"][0]["checked"]), (listen.AWAY, True, 0))
+        self.assertEqual((self.me.once(), "Connection refused" in self.me.view()["away"], self.me.state["podcasts"][0]["checked"]), (listen.AWAY, True, 0))
 
     def test_a_copy_that_breaks_off_carries_on(self):
         real, calls = self.me.board.send, []
@@ -215,6 +215,13 @@ class Work(unittest.TestCase):
         self.assertEqual((len(sends), sends[0], sends[1][1]), (2, (0, False), False))    # stopped, and went on after the film
         with open(big, "rb") as f:
             self.assertEqual(self.me.board.read("/Podcasts/X/big.mp3"), f.read())
+
+    def test_a_mac_that_blocks_it_says_where_to_look(self):
+        for system, err, hint in (("darwin", OSError(errno.EHOSTUNREACH, "No route to host"), True), ("darwin", OSError(errno.EHOSTDOWN, "Host is down"), False),
+                                  ("linux", OSError(errno.EHOSTUNREACH, "No route to host"), False), ("darwin", TimeoutError("timed out"), False)):
+            with unittest.mock.patch.object(sys, "platform", system):
+                say = listen.unanswered(err)
+            self.assertEqual(("Local Network" in say, (err.strerror or "timed out") in say), (hint, True), say)
 
     def test_serial(self):
         Site.kind = "serial"

@@ -22,7 +22,7 @@ li span:last-child{flex:none;color:var(--dim)}
 #drop{border:2px dashed #ffffff40;border-radius:14px;padding:26px 18px;text-align:center;margin-top:14px;display:block;cursor:pointer}#drop.on{border-color:var(--hot);background:var(--s1)}
 #drop input{position:absolute;opacity:0;width:1px;height:1px;min-height:0;padding:0}#drop:focus-within{outline:3px solid #fff;outline-offset:2px}
 </style></head><body><main>
-<h1>Podcasts and audiobooks</h1><p id="now" class="dim" role="status">Loading</p><div class="track"><i></i></div>
+<h1>Podcasts and audiobooks</h1><p id="now" class="dim" role="status">Loading</p><div class="track"><i></i></div><button id="retry" hidden>Try again now</button>
 <h2>Podcasts</h2><p class="dim">Paste an RSS feed or an Apple Podcasts link. The newest episodes go on the card, and older ones come off as new ones arrive.</p>
 <form id="add"><input class="grow" id="url" placeholder="RSS feed" aria-label="RSS feed" autocomplete="off" spellcheck="false" required><label>Keep <input type="number" id="keep" min="1" max="100" value="5" required aria-label="Episodes to keep"></label><button class="go">Add</button></form>
 <p id="addbad" class="bad" role="alert"></p><div id="pods"></div>
@@ -44,7 +44,8 @@ async function post(path, body) {
 }
 let last = '', sure = null;
 function draw(s) {
-  $('now').textContent = s.away ? "The media server isn't answering. This tries again every few minutes." : s.now || (s.podcasts.length ? 'Up to date. Looks for new episodes every hour.' : 'Ready.');
+  $('now').textContent = s.away ? s.away + ' This tries again every few minutes.' : s.now || (s.podcasts.length ? 'Up to date. Looks for new episodes every hour.' : 'Ready.');
+  $('retry').hidden = !s.away;
   document.querySelector('.track').style.visibility = s.now && s.share != null ? 'visible' : 'hidden';
   document.querySelector('.track i').style.width = (s.share || 0) * 100 + '%';
   const text = JSON.stringify([s.podcasts, s.books, s.jobs, sure]);
@@ -62,6 +63,7 @@ function draw(s) {
     ...s.books.map(b => el('div', { className: 'item' }, el('b', {}, b.title), el('p', { className: 'dim' }, [b.by, b.parts > 1 ? b.parts + ' parts' : '', time(b.mins)].filter(Boolean).join(' · ')))));
 }
 const look = () => fetch('/state').then(r => r.json()).then(draw, () => { $('now').textContent = 'This page has stopped. Open it again with Open Listen.'; });
+$('retry').onclick = () => { $('retry').hidden = true; $('now').textContent = 'Trying again.'; post('/look', {}).catch(() => {}); };
 $('add').onsubmit = async e => {
   e.preventDefault();
   const b = e.target.querySelector('button');

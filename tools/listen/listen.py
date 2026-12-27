@@ -17,7 +17,7 @@ removes podcast episodes that it copied itself. Films go first: while this Mac's
 Settings, all optional: BACKSEAT_BOARD (http://192.168.1.84), BACKSEAT_LISTEN_PORT (8766),
 BACKSEAT_LISTEN_DATA (the "data" folder beside this file).
 """
-import hashlib, hmac, html, http.client, json, os, re, shutil, subprocess, sys, tempfile, threading, time, zipfile
+import errno, hashlib, hmac, html, http.client, json, os, re, shutil, subprocess, sys, tempfile, threading, time, zipfile
 import urllib.error, urllib.request
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
@@ -83,6 +83,15 @@ def numbered(name):
 
 # ---------------------------------------------------------------- the board
 
+def unanswered(e):
+    """Why the board can't be reached, with the system's own words for whoever has to look into it."""
+    say = "The media server isn't answering. Is it on, and plugged in to the home network?"
+    if e.__class__ is OSError and e.errno == errno.EHOSTUNREACH and sys.platform == "darwin":     # what macOS says when it blocks a program
+        say += (" If other programs can open it, this Mac is blocking this page: in System Settings, Privacy & Security, "
+                "Local Network, turn on Terminal, then try again.")
+    return "%s (%s, %s)" % (say, BOARD, getattr(e, "strerror", None) or str(e) or e.__class__.__name__)
+
+
 class Filming(Exception):
     """A film started copying, so this copy stops for now."""
 
@@ -129,7 +138,7 @@ class Board:
             r = c.getresponse()
             return r.status, r.read()
         except (OSError, http.client.HTTPException) as e:
-            raise Away("The media server isn't answering. Is it on, and plugged in to the home network?") from e
+            raise Away(unanswered(e)) from e
         finally:
             c.close()
 
@@ -475,7 +484,7 @@ class Listen:
         self.lock, self.bell = threading.RLock(), threading.Event()
         self.board = Board(BOARD, self.state["token"])
         self.board.moved = self.moving
-        self.now, self.share, self.away, self.jobs = None, None, False, []
+        self.now, self.share, self.away, self.jobs = None, None, None, []        # away: why the board can't be reached
         for f in os.listdir(os.path.join(DATA, "work")):     # left over from a stop half way
             shutil.rmtree(os.path.join(DATA, "work", f), ignore_errors=True)
 
@@ -648,7 +657,7 @@ class Listen:
     # ---- one thing at a time
     def once(self):
         """One round of everything that is due. Returns seconds until the next look."""
-        self.away = False
+        away, self.away = self.away, None
         try:
             for job in [j for j in list(self.jobs) if not j["error"]]:
                 try:
@@ -675,8 +684,10 @@ class Listen:
                     p["error"] = str(e)
                 p["checked"] = time.time()
                 self.save()
-        except Away:
-            self.away = True
+        except Away as e:
+            self.away = str(e)
+            if self.away != away:
+                print(time.strftime("%d %b %H:%M ") + self.away, file=sys.stderr, flush=True)
             return AWAY
         finally:
             self.doing(None)
