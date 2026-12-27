@@ -22,7 +22,7 @@ LAST_WAIT = int(os.environ.get("LAST_WAIT", "300"))
 # It is read again before each title, so it can grow while this runs: replace it with a rename.
 VIDEO = (".mkv", ".mp4", ".m4v", ".avi", ".ts", ".mov", ".webm")
 QUALITY = re.compile(r"[ .\[(_-]+(WEB|WEBDL|WEB-DL|WEBRip|Blu-?ray|BDRip|BRRip|HDTV|SDTV|DVD|DVDRip|HDRip|PROPER|REPACK|\d{3,4}p)\b.*$", re.I)
-PLAIN = str.maketrans("\u2018\u2019\u2013\u2014", "''--", "\u201c\u201d\u2026")     # keep names plain for the board
+PLAIN = str.maketrans("\u2018\u2019\u2013\u2014+", "''---", "\u201c\u201d\u2026")    # keep names plain for the board; + can be read as a space
 say_lock = threading.Lock()
 
 
