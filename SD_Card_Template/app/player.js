@@ -163,7 +163,7 @@ function startItem(index, from) {
   $.cover.style.backgroundImage = pic;
   $.cover.classList.remove('off');
   const nx = P.items[index + 1];
-  $.row.hidden = !nx && !it.audio;
+  $.row.classList.toggle('bare', !nx && !it.audio);      // then it holds the Sideways button at most
   $.more.hidden = !nx;
   $.next.hidden = true;
   if (nx) {
@@ -391,7 +391,7 @@ function tick() {
   const last = length() - here(), nx = P.items[P.index + 1];
   $.next.hidden = !(nx && !P.it.audio && P.moved && !P.want && !P.skip && !P.drag && length() > NEXT_AT * 2 && last <= NEXT_AT);
   if (!$.next.hidden) $.nextIn.textContent = `Next in ${Math.max(0, Math.ceil(last))}`;
-  if (nx) $.row.style.visibility = $.next.hidden ? '' : 'hidden';
+  $.row.style.visibility = $.next.hidden ? '' : 'hidden';
 
   const busy = P.it.audio || !P.moved || P.drag || !$.menu.hidden || !$.msg.hidden || !P.intent;
   if (!busy && P.hideAt && t > P.hideAt && !P.locked) idle(true);

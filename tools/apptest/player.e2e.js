@@ -201,7 +201,7 @@ const tests = {
     assert.equal(await p.evaluate(() => store.progress('/Movies/Ep 1.mp4').s), 1);
     assert.match(await p.textContent('.p-name small'), /Ep 2/);
     await tap(p, '.p-row [data-do=next]'); await p.waitForFunction(() => changed.length === 2); await playing(p);
-    assert.equal(await p.isVisible('.p-row'), false, 'no next on the last one');
+    assert.equal(await p.isVisible('.p-row [data-do=next]'), false, 'no next on the last one');
     await p.waitForFunction(() => shut.length === 1, null, { timeout: 60000 });
     assert.deepEqual(await p.evaluate(() => shut[0]), [2, true, null]);
     return p;
@@ -362,6 +362,21 @@ const tests = {
     await p.click('#go'); await playing(p);
     assert.equal(await p.evaluate(() => document.querySelector('#player').classList.contains('turned')), true, 'remembered');
     await tap(p, '[data-do=turn]'); assert.equal(await p.evaluate(() => v.offsetWidth < v.offsetHeight), true);
+    return p;
+  },
+  async 'a film turns sideways and back too, and so does the last episode'() {
+    for (const a of [{ items: film() }, { items: eps(), index: 2 }]) {
+      const p = await open(a), wide = () => p.evaluate(() => v.offsetWidth > v.offsetHeight);
+      await tap(p, '[data-do=turn]'); assert.equal(await wide(), true); await shot(p, 'film-sideways');
+      assert.equal(await p.locator('.p-row [data-do=next]').isVisible(), false);
+      await p.setViewportSize({ width: 844, height: 390 }); assert.equal(await p.locator('.p-row').isVisible(), false, 'no empty row');
+      await p.setViewportSize({ width: 390, height: 844 });
+      await tap(p, '[data-do=turn]'); assert.equal(await wide(), false); assert.deepEqual(p.errors, []); await p.context().close();
+    }
+    const l = await open({ items: eps(), index: 1, from: 46 });      // the last one starting by itself
+    await l.waitForFunction(() => changed.length === 1, null, { timeout: 25000 }); await playing(l);
+    assert.equal(await l.locator('[data-do=turn]').isVisible(), true); await l.context().close();
+    const p = await open({ items: film() }, { phone: false }); assert.equal(await p.locator('.p-row').isVisible(), false);
     return p;
   },
   async 'plain MP4 works too'() {

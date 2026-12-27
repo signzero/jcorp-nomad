@@ -90,10 +90,10 @@ html.bs-playing,html.bs-playing body{overflow:hidden;overscroll-behavior:none}
 @media(prefers-reduced-motion:reduce){#player *{transition:none!important}.p-spin{animation-duration:3s}#player .p-hold.on::before{transition:transform 1.2s linear!important}}
 
 /* sideways on an upright screen, for phones with the rotation lock on. The player's left edge is the screen's top */
-.p-turn{display:none!important}
+.p-turn,.p-row.bare{display:none!important}
 @media(orientation:portrait) and (pointer:coarse){
   #player .p-turn:not([hidden]){display:inline-flex!important;margin-right:auto}
-  #player .p-row{gap:8px}
+  #player .p-row{gap:8px;display:flex!important}
   #player:not(.turned):not(.aud) .p-row .p-btn{padding:0 12px}
   #player.turned{inset:0 auto auto 0;width:100vh;width:100dvh;height:100vw;transform-origin:0 0;transform:translateX(100vw) rotate(90deg);
     --p-t:10px;--p-b:8px;--p-l:max(16px,env(safe-area-inset-top,0px));--p-r:max(16px,env(safe-area-inset-bottom,0px))}
