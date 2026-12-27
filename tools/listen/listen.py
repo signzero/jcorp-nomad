@@ -11,7 +11,8 @@ Audiobooks: an .m4b, or an .mp3 set (a .zip or the loose files). One long file i
 chapters, without changing the sound. Copy-protected files (Audible's .aax) can't be used.
 
 The board needs no internet: this Mac does the fetching, over the home network. It only ever
-removes podcast episodes that it copied itself. Python 3 and ffmpeg, nothing else to install.
+removes podcast episodes that it copied itself. Films go first: while this Mac's film uploader
+(upload.py) runs, it stops and waits, then carries on where it was. Python 3 and ffmpeg, nothing else to install.
 
 Settings, all optional: BACKSEAT_BOARD (http://192.168.1.84), BACKSEAT_LISTEN_PORT (8766),
 BACKSEAT_LISTEN_DATA (the "data" folder beside this file).
@@ -28,6 +29,7 @@ BOARD = os.environ.get("BACKSEAT_BOARD", "http://192.168.1.84").rstrip("/")
 PORT = int(os.environ.get("BACKSEAT_LISTEN_PORT", "8766"))
 DATA = os.environ.get("BACKSEAT_LISTEN_DATA", os.path.join(HERE, "data"))
 EVERY, AWAY = 3600, 300                  # seconds between looks, and between tries while the board is off
+LOOK, QUIET = 3, 60                                 # seconds: between looks for a film copying, and without one before going on
 MOST = 100                               # episodes of one podcast
 AGENT = "Mozilla/5.0 (compatible; podcast fetcher)"
 SOUND, PICS = (".m4b", ".m4a", ".mp3", ".aac", ".flac", ".wav"), (".jpg", ".jpeg", ".png", ".webp")
@@ -81,12 +83,40 @@ def numbered(name):
 
 # ---------------------------------------------------------------- the board
 
+class Filming(Exception):
+    """A film started copying, so this copy stops for now."""
+
+
+def filming():
+    """Is this Mac's film uploader running?"""
+    try:
+        out = subprocess.run(["ps", "-axww", "-o", "args="], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    # Python running it, not an editor or a command that only mentions it
+    return any(re.match(r"\S*python[\d.]*\s(?:.*[\s/])?upload\.py(?:\s|$)", line, re.I) for line in out.splitlines())
+
+
 class Board:
     """Uploads the way the board's own page does: /upload with dir, total and offset, so a copy
     that breaks off carries on where it stopped."""
 
     def __init__(self, url, token=None):
         self.at, self.token, self.moved = urlsplit(url), token, None
+        self.waiting = False                      # for films to finish copying
+
+    def films_first(self):
+        """Returns once no film has been copying for a while: there are short gaps between films."""
+        if not filming():
+            return
+        self.waiting, quiet = True, time.time()
+        try:
+            while time.time() - quiet < QUIET:
+                time.sleep(LOOK)
+                if filming():
+                    quiet = time.time()
+        finally:
+            self.waiting = False
 
     def ask(self, method, path, body=None, headers=None, wait=30):
         make = http.client.HTTPSConnection if self.at.scheme == "https" else http.client.HTTPConnection
@@ -128,17 +158,22 @@ class Board:
         folder, name = path.rsplit("/", 1)
         if self.size(path) == total and not path.endswith(".json"):
             return
-        for go in range(6):
+        go = 0
+        while go < 6:
+            self.films_first()
             code, body = self.patient("GET", "/upload-status?" + urlencode({"path": path, "total": total}))
             have = max(0, json.loads(body).get("part", 0)) if code == 200 else 0
             if have >= total:                     # all there but never finished: start over
                 have = 0
             try:
                 code, body = self.send(local, folder, name, total, have)
+            except Filming:
+                continue
             except Away:
                 if go == 5:
                     raise
                 time.sleep(2 + go * 2)
+                go += 1
                 continue
             if code == 200:
                 if self.size(path) != total:
@@ -149,6 +184,7 @@ class Board:
             if code == 401:
                 raise Trouble("The media server wants its admin password. Sign in at the bottom of this page.")
             time.sleep(2 + go)
+            go += 1
         raise Trouble("The media server refused %s (%d)." % (name, code))
 
     def send(self, local, folder, name, total, offset):
@@ -161,8 +197,12 @@ class Board:
             yield head
             with open(local, "rb") as f:
                 f.seek(offset)
-                left = total - offset
+                left, looked = total - offset, time.time()
                 while left > 0:
+                    if time.time() - looked > LOOK:
+                        if filming():
+                            raise Filming()
+                        looked = time.time()
                     b = f.read(min(65536, left))
                     if not b:
                         break
@@ -190,6 +230,7 @@ class Board:
         return body
 
     def reindex(self, folder):
+        self.films_first()
         for _ in range(20):                       # 409: it is already reading some folder
             code, _ = self.form("/api/reindex", path=folder)
             if code != 409:
@@ -654,7 +695,7 @@ class Listen:
 
     def view(self):
         with self.lock:
-            return {"now": self.now, "share": self.share, "away": self.away, "board": BOARD,
+            return {"now": "Waiting for films to finish copying." if self.board.waiting else self.now, "share": self.share, "away": self.away, "board": BOARD,
                     "podcasts": [{"id": p["id"], "title": p["title"], "keep": p["keep"], "error": p["error"], "leaving": p["leaving"], "checked": p["checked"],
                                   "episodes": [{"title": e["title"], "on": e["on"], "mins": minutes(e["secs"])} for e in sorted(p["episodes"].values(), key=lambda e: -e["on"])]}
                                  for p in self.state["podcasts"]],

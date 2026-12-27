@@ -177,6 +177,45 @@ class Work(unittest.TestCase):
         with open(SOUND, "rb") as f:
             self.assertEqual(self.me.board.read("/Podcasts/X/a.mp3"), f.read())
 
+    def test_films_go_first(self):
+        real, films, looks = listen.filming, [], (listen.LOOK, listen.QUIET)
+        fake = os.path.join(TMP, "upload.py")
+        with open(fake, "w") as f:
+            f.write("import time; time.sleep(3)")
+        big = os.path.join(TMP, "big.mp3")
+        with open(big, "wb") as f:
+            f.write(os.urandom(3 << 20))
+        sends, send = [], self.me.board.send
+
+        def watched(local, folder, name, total, offset):
+            sends.append((offset, bool(films) and films[0].poll() is None))
+            return send(local, folder, name, total, offset)
+
+        def moved(done, total):                    # a film starts part way through
+            if not films and done > total // 3:
+                films.append(subprocess.Popen([sys.executable, fake]))
+                until = time.time() + 5
+                while not real() and time.time() < until:
+                    time.sleep(0.05)
+                time.sleep(0.1)
+        try:
+            self.assertFalse(real())
+            listen.LOOK, listen.QUIET = 0.05, 0.5
+            self.me.board.send, self.me.board.moved = watched, moved
+            t = threading.Thread(target=self.me.board.put, args=(big, "/Podcasts/X/big.mp3"))
+            t.start()
+            time.sleep(2.5)
+            self.assertEqual(self.me.view()["now"], "Waiting for films to finish copying.")
+            t.join(20)
+            self.assertFalse(t.is_alive())
+        finally:
+            listen.LOOK, listen.QUIET = looks
+            for f in films:
+                f.wait()
+        self.assertEqual((len(sends), sends[0], sends[1][1]), (2, (0, False), False))    # stopped, and went on after the film
+        with open(big, "rb") as f:
+            self.assertEqual(self.me.board.read("/Podcasts/X/big.mp3"), f.read())
+
     def test_serial(self):
         Site.kind = "serial"
         self.me.add(self.feed, 3)
