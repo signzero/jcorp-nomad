@@ -19,8 +19,7 @@ ENCODER = os.environ.get("ENCODER", HOME + "/backseat-encode.sh")
 SETTLE = int(os.environ.get("SETTLE", "120"))      # seconds a file must have been left alone
 LAST_WAIT = int(os.environ.get("LAST_WAIT", "300"))
 # BATCH/list.json, in order: [[folder under MEDIA, or other spellings of it...], show name, or null for a film]
-with open(BATCH + "/list.json") as f:
-    LIST = json.load(f)
+# It is read again before each title, so it can grow while this runs: replace it with a rename.
 VIDEO = (".mkv", ".mp4", ".m4v", ".avi", ".ts", ".mov", ".webm")
 QUALITY = re.compile(r"[ .\[(_-]+(WEB|WEBDL|WEB-DL|WEBRip|Blu-?ray|BDRip|BRRip|HDTV|SDTV|DVD|DVDRip|HDRip|PROPER|REPACK|\d{3,4}p)\b.*$", re.I)
 PLAIN = str.maketrans("\u2018\u2019\u2013\u2014", "''--", "\u201c\u201d\u2026")     # keep names plain for the board
@@ -63,8 +62,10 @@ def probe(path):
 def scan():
     """[(card path without ending, source)], in list order. Raises OSError when the NAS is away."""
     os.listdir(MEDIA)
+    with open(BATCH + "/list.json") as f:
+        todo = json.load(f)
     found, order = {}, []
-    for folders, show in LIST:
+    for folders, show in todo:
         files = []
         for folder in folders:
             try:
