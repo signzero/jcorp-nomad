@@ -166,6 +166,15 @@ def check(card, path):
     return ""
 
 
+def english(path):
+    """Whether a subtitle file with no language in its name reads as English."""
+    with open(path, "rb") as f:
+        raw = f.read(200000)
+    text = raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8", "replace").lower()
+    words = re.findall(r"[^\W\d_]+", text)
+    return sum(w in ("the", "you", "and", "to", "of", "it", "that") for w in words) > len(words) * 0.08
+
+
 def convert(card, path):
     base, folder = os.path.basename(card), os.path.dirname(card)
     src = os.path.join(BATCH, "src", card) + os.path.splitext(path)[1]
@@ -174,6 +183,9 @@ def convert(card, path):
     stem = os.path.splitext(os.path.basename(path))[0]
     for n in os.listdir(os.path.dirname(path)):             # subtitles beside the film
         if n.startswith(stem + ".") and n.lower().endswith((".srt", ".vtt")):
+            if not re.search(r"\.(en|eng|english)\.", n[len(stem):].lower()) and not english(os.path.join(os.path.dirname(path), n)):
+                say("left out subtitles that aren't English: " + n)
+                continue
             link(os.path.join(os.path.dirname(path), n), os.path.join(BATCH, "src", card) + n[len(stem):].lower())
     begin = time.time()
     with open(os.path.join(BATCH, "log-%s.txt" % base), "w") as log:
