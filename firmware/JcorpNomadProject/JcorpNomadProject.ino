@@ -957,7 +957,7 @@ static bool isMediaFile(const String &lowerName) {
    || ext == ".ts"   || ext == ".m2ts") return true;
 
   // Audio (mp3/flac/wav plus common containers)
-  if (ext == ".mp3"  || ext == ".flac" || ext == ".wav"  || ext == ".aac"  || ext == ".m4a"
+  if (ext == ".mp3"  || ext == ".flac" || ext == ".wav"  || ext == ".aac"  || ext == ".m4a"  || ext == ".m4b"
    || ext == ".ogg"  || ext == ".opus") return true;
 
   // Images
@@ -985,7 +985,7 @@ static bool isTimedMediaExtension(const String &lowerPath) {
   if (ext == ".mp4"  || ext == ".m4v"  || ext == ".mov"  || ext == ".mkv"
    || ext == ".webm" || ext == ".ts"   || ext == ".m2ts" || ext == ".avi") return true;
 
-  if (ext == ".mp3"  || ext == ".m4a"  || ext == ".flac" || ext == ".wav"
+  if (ext == ".mp3"  || ext == ".m4a"  || ext == ".m4b"  || ext == ".flac" || ext == ".wav"
    || ext == ".ogg"  || ext == ".opus" || ext == ".aac") return true;
 
   return false;
@@ -3182,7 +3182,7 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
   else if (pLower.endsWith(".wav")) { mimeType = "audio/wav"; isMediaStream = true; }
   else if (pLower.endsWith(".ogg")) { mimeType = "audio/ogg"; isMediaStream = true; }
   else if (pLower.endsWith(".aac")) { mimeType = "audio/aac"; isMediaStream = true; }
-  else if (pLower.endsWith(".m4a")) { mimeType = "audio/mp4"; isMediaStream = true; }
+  else if (pLower.endsWith(".m4a") || pLower.endsWith(".m4b")) { mimeType = "audio/mp4"; isMediaStream = true; }
   else if (pLower.endsWith(".mp4")) { mimeType = "video/mp4"; isMediaStream = true; }
   else if (pLower.endsWith(".webm")) { mimeType = "video/webm"; isMediaStream = true; }
   else if (pLower.endsWith(".m4v")) { mimeType = "video/x-m4v"; isMediaStream = true; }
@@ -5442,6 +5442,15 @@ static inline std::pair<int,int> chooseWorkBudget() {
   return { 20, 20 };                     // very busy: crawl
 }
 
+// Backseat's Listen section. Like /Shows, one index holds everything in the folder.
+static const char *nomadListenBucket(const String &path) {
+#if BACKSEAT
+  if (path.startsWith("/Audiobooks/")) return "/Audiobooks";
+  if (path.startsWith("/Podcasts/")) return "/Podcasts";
+#endif
+  return nullptr;
+}
+
 // Trigger indexing for known media directories when it's safe to do so.
 void triggerIndexingIfNeeded(const String& filePath) {
   // Only trigger indexing for media files in known directories
@@ -5449,7 +5458,7 @@ void triggerIndexingIfNeeded(const String& filePath) {
       filePath.startsWith("/Movies/") || filePath.startsWith("/Books/") ||
       filePath.startsWith("/Gallery/") || filePath.startsWith("/Files/") ||
       filePath.startsWith("/Games/") || filePath.startsWith("/Cookbook/") ||
-      filePath.startsWith("/Workshop/")) {
+      filePath.startsWith("/Workshop/") || nomadListenBucket(filePath)) {
 
     // Extract the parent directory for indexing
     String parentDir = parentDirFromPath(filePath);
@@ -5720,6 +5729,7 @@ static inline bool isBucketRootPath(const String &p) {
 String indexTargetForPath(const String &path) {
   if (path.startsWith("/Music/")) return String("/Music");
   if (path.startsWith("/Shows/")) return String("/Shows");
+  if (const char *bucket = nomadListenBucket(path)) return String(bucket);
   return path;
 }
 
@@ -8669,6 +8679,8 @@ server.on("/api/wifi-scan", HTTP_GET, [](AsyncWebServerRequest *request){
       buildBucketIndex("/Books");
     } else if(p.startsWith("/Books/")){
       buildBucketIndex("/Books");
+    } else if (const char *bucket = nomadListenBucket(p)) {
+      buildBucketIndex(bucket);
     } else if (p.indexOf('/', 1) < 0) {
       // For other top-level buckets, rebuild that bucket
       buildBucketIndex(p);

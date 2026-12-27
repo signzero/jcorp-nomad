@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Backseat Listen</title>
+<style>
+:root{color-scheme:dark;--bg:#121113;--s1:#1c1b1e;--s2:#323035;--line:#ffffff1c;--ink:#f6f4f1;--dim:#aaa5a0;--hot:#ff6426;--bad:#ff8f84}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+main{max-width:760px;margin:0 auto;padding:32px 20px 64px}
+h1,h2,p{margin:0}h1{font-size:30px;letter-spacing:-.02em;line-height:1.2}h2{font-size:20px;margin:40px 0 6px}
+.dim{color:var(--dim)}.bad{color:var(--bad)}
+#now{margin-top:8px;min-height:24px}.track{height:6px;border-radius:4px;background:var(--s2);margin-top:12px;overflow:hidden;visibility:hidden}.track i{display:block;height:100%;background:var(--hot)}
+form{display:flex;flex-wrap:wrap;gap:10px;margin:14px 0}
+input,button{font:inherit;color:inherit;border-radius:11px;min-height:46px;border:1px solid var(--line);background:var(--s2);padding:0 14px}
+input[type=number]{width:76px}form .grow{flex:1 1 240px}
+button{font-weight:600;cursor:pointer}button.go{background:#fff;color:#141214;border-color:#fff}button:disabled{opacity:.6}
+label{display:flex;align-items:center;gap:10px}
+:focus-visible{outline:3px solid #fff;outline-offset:2px}
+.item{background:var(--s1);border-radius:14px;padding:16px 18px;margin-top:10px}
+.top{display:flex;flex-wrap:wrap;gap:10px 14px;align-items:center}.top b{flex:1 1 220px;font-size:17px;overflow-wrap:anywhere}
+.item ul{list-style:none;margin:10px 0 0;padding:0;font-size:15px}.item li{display:flex;justify-content:space-between;gap:16px;padding:5px 0;border-top:1px solid var(--line)}
+li span:last-child{flex:none;color:var(--dim)}
+#drop{border:2px dashed #ffffff40;border-radius:14px;padding:26px 18px;text-align:center;margin-top:14px;display:block;cursor:pointer}#drop.on{border-color:var(--hot);background:var(--s1)}
+#drop input{position:absolute;opacity:0;width:1px;height:1px;min-height:0;padding:0}#drop:focus-within{outline:3px solid #fff;outline-offset:2px}
+</style></head><body><main>
+<h1>Podcasts and audiobooks</h1><p id="now" class="dim" role="status">Loading</p><div class="track"><i></i></div>
+<h2>Podcasts</h2><p class="dim">Paste an RSS feed or an Apple Podcasts link. The newest episodes go on the card, and older ones come off as new ones arrive.</p>
+<form id="add"><input class="grow" id="url" placeholder="RSS feed" aria-label="RSS feed" autocomplete="off" spellcheck="false" required><label>Keep <input type="number" id="keep" min="1" max="100" value="5" required aria-label="Episodes to keep"></label><button class="go">Add</button></form>
+<p id="addbad" class="bad" role="alert"></p><div id="pods"></div>
+<h2>Audiobooks</h2><p class="dim">Drop in an MP3 zip, a set of MP3 files, or an M4B. A long file is cut at its own chapters. Audible files are copy-protected and won't work.</p>
+<label id="drop"><span id="dropsay">Drop a book here, or click to choose</span><input type="file" id="files" multiple accept=".zip,.mp3,.m4b,.m4a,.jpg,.jpeg,.png"></label>
+<form id="names"><input class="grow" id="title" placeholder="Title, if the file has it wrong" aria-label="Title" autocomplete="off"><input class="grow" id="by" placeholder="Author" aria-label="Author" autocomplete="off"></form>
+<p id="bookbad" class="bad" role="alert"></p><div id="books"></div>
+<h2>Admin password</h2><p class="dim">Only needed once the media server has one.</p>
+<form id="sign"><input class="grow" type="password" id="pw" aria-label="Admin password" autocomplete="off" required><button>Sign in</button></form><p id="signsay" role="status"></p>
+</main><script>
+const $ = id => document.getElementById(id);
+const el = (tag, props, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids.filter(k => k != null)); return e; };
+const time = m => !m ? '' : m < 60 ? m + ' min' : Math.floor(m / 60) + 'h ' + m % 60 + 'm';
+const day = s => s ? new Date(s * 1000).toLocaleDateString('en-NZ', { day: 'numeric', month: 'short' }) : '';
+async function post(path, body) {
+  const r = await fetch(path, { method: 'POST', headers: { 'X-Backseat': '1' }, body: body instanceof Blob ? body : JSON.stringify(body) }), d = await r.json();
+  if (!r.ok) throw new Error(d.error);
+  return d;
+}
+let last = '', sure = null;
+function draw(s) {
+  $('now').textContent = s.away ? "The media server isn't answering. This tries again every few minutes." : s.now || (s.podcasts.length ? 'Up to date. Looks for new episodes every hour.' : 'Ready.');
+  document.querySelector('.track').style.visibility = s.now && s.share != null ? 'visible' : 'hidden';
+  document.querySelector('.track i').style.width = (s.share || 0) * 100 + '%';
+  const text = JSON.stringify([s.podcasts, s.books, s.jobs, sure]);
+  if (text === last || document.activeElement?.closest('#pods')?.contains(document.activeElement) && document.activeElement.type === 'number') return;
+  last = text;
+  $('pods').replaceChildren(...s.podcasts.map(p => {
+    const n = el('input', { type: 'number', min: 1, max: 100, value: p.keep, ariaLabel: 'Episodes of ' + p.title + ' to keep' });
+    n.onchange = () => n.reportValidity() && post('/keep', { id: p.id, keep: +n.value }).then(draw, e => { $('addbad').textContent = e.message; });
+    const off = el('button', { onclick: () => { if (sure !== p.id) { sure = p.id; return look(); } sure = null; post('/remove', { id: p.id }).then(draw); } }, sure === p.id ? 'Take it off the card?' : 'Remove');
+    return el('div', { className: 'item' }, el('div', { className: 'top' }, el('b', {}, p.title), ...(p.leaving ? [el('span', { className: 'dim' }, 'Being taken off')] : [el('label', {}, 'Keep', n), off])),
+      p.error ? el('p', { className: 'bad' }, p.error) : null,
+      p.episodes.length ? el('ul', {}, ...p.episodes.map(e => el('li', {}, el('span', {}, e.title), el('span', {}, [day(e.on), time(e.mins)].filter(Boolean).join(' · '))))) : p.error ? null : el('p', { className: 'dim' }, 'Nothing on the card yet.'));
+  }));
+  $('books').replaceChildren(...s.jobs.map(j => el('div', { className: 'item' }, el('div', { className: 'top' }, el('b', {}, j.name), j.error ? el('button', { onclick: () => post('/forget', { id: j.id }).then(draw) }, 'Clear') : el('span', { className: 'dim' }, 'On its way')), j.error ? el('p', { className: 'bad' }, j.error) : null)),
+    ...s.books.map(b => el('div', { className: 'item' }, el('b', {}, b.title), el('p', { className: 'dim' }, [b.by, b.parts > 1 ? b.parts + ' parts' : '', time(b.mins)].filter(Boolean).join(' · ')))));
+}
+const look = () => fetch('/state').then(r => r.json()).then(draw, () => { $('now').textContent = 'This page has stopped. Open it again with Open Listen.'; });
+$('add').onsubmit = async e => {
+  e.preventDefault();
+  const b = e.target.querySelector('button');
+  b.disabled = true; b.textContent = 'Checking'; $('addbad').textContent = '';
+  try { draw(await post('/add', { url: $('url').value, keep: +$('keep').value })); $('url').value = ''; } catch (x) { $('addbad').textContent = x.message; }
+  b.disabled = false; b.textContent = 'Add';
+};
+$('sign').onsubmit = async e => { e.preventDefault(); try { await post('/signin', { password: $('pw').value }); $('pw').value = ''; $('signsay').textContent = 'Signed in.'; } catch (x) { $('signsay').textContent = x.message; } };
+$('names').onsubmit = e => e.preventDefault();
+let busy = false;
+async function take(files) {
+  files = [...files];
+  if (!files.length || busy) return;
+  busy = true; $('bookbad').textContent = '';
+  const id = Array.from(crypto.getRandomValues(new Uint8Array(8)), x => x.toString(16).padStart(2, '0')).join('');
+  try {
+    for (const [i, f] of files.entries()) { $('dropsay').textContent = `Reading ${f.name} (${i + 1} of ${files.length})`; await post(`/file?id=${id}&name=${encodeURIComponent(f.name)}`, f); }
+    draw(await post('/book', { id, name: $('title').value || files[0].name.replace(/\.\w+$/, ''), title: $('title').value, by: $('by').value }));
+    $('title').value = $('by').value = '';
+  } catch (x) { $('bookbad').textContent = x.message; }
+  busy = false; $('files').value = ''; $('dropsay').textContent = 'Drop a book here, or click to choose';
+}
+$('files').onchange = e => take(e.target.files);
+for (const n of ['dragover', 'drop', 'dragleave']) addEventListener(n, e => { e.preventDefault(); $('drop').classList.toggle('on', n === 'dragover'); if (n === 'drop') take(e.dataTransfer.files); });
+look(); setInterval(look, 1500);
+</script></body></html>

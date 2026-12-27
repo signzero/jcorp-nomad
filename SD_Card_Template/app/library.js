@@ -19,8 +19,8 @@ export const media = path => '/media?file=' + encodeURIComponent(path);
 export const direct = path => path.split('/').map(encodeURIComponent).join('/');
 export const routeOf = key => '/t/' + encodeURIComponent(key);
 
-const natural = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
-const same = s => s.normalize('NFC').toLowerCase();
+export const natural = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+export const same = s => s.normalize('NFC').toLowerCase();
 export const fold = s => String(s).normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
   .replace(/['’]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 
@@ -57,13 +57,13 @@ export function* parseSteps(text, root) {
 /* ---------- names ---------- */
 const TAG = /[\s.(\-]+(?:2160p|1080[pi]|720p|576p|480p|4k|uhd|hdr(?:10)?|blu-?ray|b[dr]rip|web-?(?:dl|rip)|hdtv|dvd(?:rip|scr)?|x26[45]|h\.?26[45]|hevc|xvid|aac(?:2\.0)?|ac3|dts|10bit|remux|proper|repack)(?=$|[\s.)\-])/i;
 const okYear = y => y >= 1890 && y <= 2039;
-const spaced = s => {
+export const spaced = s => {
   s = s.replace(/_+/g, ' ');
   if (!/\s/.test(s) && /\./.test(s)) s = s.replace(/(^|\.)((?:\p{L}\.){2,})/gu, (m, a, b) => (a ? ' ' : '') + b.replace(/\./g, '\u0001') + '.')
     .replace(/\.+/g, ' ').replace(/\u0001/g, '.');
   return s.replace(/\s+/g, ' ').trim();
 };
-const tidy = s => s.replace(/\[[^\]]*\]|\{[^}]*\}/g, ' ').replace(/\(\s*\)/g, ' ').replace(/\s+/g, ' ').replace(/^[\s\-–_,:]+|[\s\-–_,:]+$/g, '');
+export const tidy = s => s.replace(/\[[^\]]*\]|\{[^}]*\}/g, ' ').replace(/\(\s*\)/g, ' ').replace(/\s+/g, ' ').replace(/^[\s\-–_,:]+|[\s\-–_,:]+$/g, '');
 
 /** "Up.2009.1080p.x264" or "Up (2009)" to {t:"Up", y:2009}. A bare year stays in the title
     unless the name is plainly a release name: "Wonder Woman 1984" is a title. */
@@ -117,10 +117,10 @@ const seasonOf = seg => {
 
 /* ---------- files that belong together ---------- */
 const PLAYS = ['mp4', 'm4v', 'mov'], CANT = new Set('mkv avi wmv webm ts m2ts mts flv mpg mpeg vob divx ogv 3gp'.split(' '));
-const PICS = ['jpg', 'jpeg', 'png', 'webp'];
+export const PICS = ['jpg', 'jpeg', 'png', 'webp'];
 const ASIDE = /^(?:extras?|featurettes?|trailers?|samples?|behind the scenes|deleted scenes|interviews)$/i;
-const cut = p => { const i = p.lastIndexOf('/'); return [p.slice(0, i), p.slice(i + 1)]; };
-const split = n => { const i = n.lastIndexOf('.'); return i > 0 ? [n.slice(0, i), n.slice(i + 1).toLowerCase()] : [n, '']; };
+export const cut = p => { const i = p.lastIndexOf('/'); return [p.slice(0, i), p.slice(i + 1)]; };
+export const split = n => { const i = n.lastIndexOf('.'); return i > 0 ? [n.slice(0, i), n.slice(i + 1).toLowerCase()] : [n, '']; };
 
 function* folders(entries) {
   const all = new Map();
@@ -157,7 +157,7 @@ function* folders(entries) {
   return all;
 }
 
-const pic = (f, ...stems) => {
+export const pic = (f, ...stems) => {
   if (f) for (const s of stems) for (const x of PICS) { const p = f.files.get(same(s) + '.' + x); if (p) return p; }
   return null;
 };
@@ -187,12 +187,12 @@ function subsFor(f, vid) {
 const RATINGS = ['G', 'PG', 'M'];
 const str = (v, max) => typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().slice(0, max) : '';
 const num = (v, lo, hi) => typeof v === 'number' && v >= lo && v <= hi ? Math.round(v) : null;
-const readFacts = json => {
+export const readFacts = json => {
   const t = json && typeof json === 'object' && json.titles, map = new Map();
   if (t && typeof t === 'object') for (const k of Object.keys(t)) if (t[k] && typeof t[k] === 'object') map.set(same(k.replace(/(.)\/$/, '$1')), t[k]);
   return map;
 };
-const factsOf = f => ({
+export const factsOf = f => ({
   t: str(f?.title, 200),
   y: num(f?.year, 1870, 2100),
   mins: num(f?.mins, 1, 1500),
@@ -200,6 +200,7 @@ const factsOf = f => ({
   g: (Array.isArray(f?.genres) ? f.genres : []).map(x => str(x, 30)).filter(Boolean).slice(0, 5),
   plot: str(f?.plot, 1200),
   added: num(f?.added, 1, 1e11) || 0,
+  by: str(f?.by, 80),
 });
 
 /* ---------- films ---------- */
@@ -292,32 +293,38 @@ export function* showSteps(entries, facts, root = '/Shows') {
   return { titles, skipped };
 }
 
+/* ---------- audiobooks and podcasts (read by listen.js) ---------- */
+export const isAudio = t => t.k === 'book' || t.k === 'pod';
+/** A book in many files keeps one place for the whole book, under its own key: d is the part. */
+export const oneSlot = t => t.k === 'book' && t.eps.length > 1;
+
 /** Runs one of the *Steps above to the end in one go. */
 export const runNow = gen => { let r; do r = gen.next(); while (!r.done); return r.value; };
 
 /* ---------- a small copy for the phone ---------- */
-const FIELDS = ['key', 'k', 't', 'y', 'mins', 'r', 'g', 'plot', 'added', 'poster', 'wide'];
+const FIELDS = ['key', 'k', 't', 'y', 'mins', 'r', 'g', 'plot', 'added', 'poster', 'wide', 'by'];
 /** Plain arrays, with each show's folder left out of its episodes' paths. */
 export const pack = titles => titles.map(t => {
-  const base = t.k === 'show' ? t.key : cut(t.key)[0], sh = p => p && p.startsWith(base + '/') ? '.' + p.slice(base.length) : p;
+  const base = t.k !== 'movie' ? t.key : cut(t.key)[0], sh = p => p && p.startsWith(base + '/') ? '.' + p.slice(base.length) : p;
   return [...FIELDS.map(f => f === 'key' || !(f === 'poster' || f === 'wide') ? t[f] : sh(t[f])), t.seasons.map(s => [s.s, s.name]),
     t.eps.map(e => {
       const stem = split(e.path)[0];
-      const row = [sh(e.path), e.hls ? 1 : 0, e.t, e.s, e.n, e.mins, e.still === stem + '.jpg' ? 1 : sh(e.still), e.n2, e.plot, e.subs.map(s => [sh(s.path), s.label, s.lang])];
-      while (row.length > 5 && (row[row.length - 1] == null || row[row.length - 1] === '' || row[row.length - 1].length === 0)) row.pop();
+      const row = [sh(e.path), e.hls ? 1 : 0, e.t, e.s, e.n, e.mins, e.still === stem + '.jpg' ? 1 : sh(e.still), e.n2, e.plot, e.subs.map(s => [sh(s.path), s.label, s.lang]), e.on];
+      while (row.length > 5 && (!row[row.length - 1] || row[row.length - 1].length === 0)) row.pop();
       return row;
     })];
 });
 export const unpack = rows => rows.map(r => {
   const t = {};
   FIELDS.forEach((f, i) => { t[f] = r[i]; });
-  const base = t.k === 'show' ? t.key : cut(t.key)[0], full = p => typeof p === 'string' && p[0] === '.' ? base + p.slice(1) : p ?? null;
+  if (t.by === null) delete t.by;
+  const base = t.k !== 'movie' ? t.key : cut(t.key)[0], full = p => typeof p === 'string' && p[0] === '.' ? base + p.slice(1) : p ?? null;
   t.poster = full(t.poster); t.wide = full(t.wide);
   t.seasons = r[FIELDS.length].map(([s, name]) => ({ s, name }));
   t.eps = r[FIELDS.length + 1].map(e => {
     const path = full(e[0]);
     return { path, hls: !!e[1], t: e[2], s: e[3], n: e[4] ?? null, mins: e[5] ?? null, still: e[6] === 1 ? split(path)[0] + '.jpg' : full(e[6]),
-      n2: e[7] ?? null, plot: e[8] ?? '', subs: (e[9] || []).map(([p, label, lang]) => ({ path: full(p), label, lang })) };
+      n2: e[7] ?? null, plot: e[8] ?? '', subs: (e[9] || []).map(([p, label, lang]) => ({ path: full(p), label, lang })), ...(e[10] ? { on: e[10] } : {}) };
   });
   return t;
 });
@@ -346,6 +353,17 @@ export function stateOf(t, get) {
     const p = get(t.key), len = p?.d || (t.mins || 0) * 60;
     return { live: !!p && p.s === 0 && p.p > 0, done: !!p && p.s === 1, i: 0, pos: p && p.s === 0 ? p.p : 0, at: p?.t || 0, len };
   }
+  if (oneSlot(t)) {
+    const x = get(t.key), n = t.eps.length, done = x?.s === 1, i = x && !done ? Math.min(n, Math.max(1, x.d)) - 1 : 0, pos = x && !done ? x.p : 0;
+    const len = (t.eps[i].mins || 0) * 60, all = t.eps.every(e => e.mins);
+    return { live: !!x && !done && (pos > 0 || i > 0), done, i, pos, at: x?.t || 0, len, share: (i + (len ? Math.min(1, pos / len) : 0)) / n,
+      left: all ? Math.max(60, t.eps.slice(i).reduce((a, e) => a + e.mins * 60, -pos)) : 0 };
+  }
+  if (t.k === 'pod') {                                        // the one they're part way through, or the first not heard
+    const got = t.eps.map(e => get(e.path)), on = got.map((p, i) => [p, i]).filter(([p]) => p?.s === 0 && p.p > 0).sort((a, b) => b[0].t - a[0].t)[0];
+    const i = on ? on[1] : Math.max(0, got.findIndex(p => p?.s !== 1)), p = got[i];
+    return { live: !!on, done: got.every(p => p?.s === 1), i, pos: on ? p.p : 0, at: p?.t || 0, len: p?.d || (t.eps[i].mins || 0) * 60 };
+  }
   let last = -1, at = -1, seen = 0;
   const got = t.eps.map((e, i) => {
     const p = get(e.path);
@@ -364,6 +382,13 @@ export function stateOf(t, get) {
   }
   const p = got[i];
   return { live, done, i, pos: p && p.s === 0 ? p.p : 0, at: Math.max(at, 0), len: p?.d || (t.eps[i].mins || 0) * 60 };
+}
+
+/** One part or episode for its row: {done, pos, len}. */
+export function epStateOf(t, i, st, get) {
+  if (oneSlot(t)) return { done: st.done || i < st.i, pos: i === st.i ? st.pos : 0, len: (t.eps[i].mins || 0) * 60 };
+  const p = get(t.eps[i].path);
+  return { done: p?.s === 1, pos: p && p.s === 0 ? p.p : 0, len: p?.d || 0 };
 }
 
 /** What fits in a drive of so many minutes: [{t, mins, eps}], unwatched and longest first. */
@@ -393,7 +418,7 @@ export function fits(titles, get, drive) {
 const folded = new WeakMap();
 const hay = t => {
   let h = folded.get(t);
-  if (!h) folded.set(t, h = { t: fold(t.t), g: t.g.map(fold), e: null });
+  if (!h) folded.set(t, h = { t: fold(t.t), g: [...t.g, t.by || ''].map(fold), e: null });
   return h;
 };
 /** [{t, ep}]: ep is the episode that matched, when the show's own name didn't. */
@@ -404,7 +429,7 @@ export function search(titles, q) {
   for (const t of titles) {
     const h = hay(t);
     let score = h.t.startsWith(all) ? 0 : (' ' + h.t).includes(' ' + all) ? 1 : words.every(w => h.t.includes(w)) ? 2 : h.g.some(g => g.startsWith(all)) ? 3 : -1, ep = null;
-    if (score < 0 && t.k === 'show' && all.length > 1) {
+    if (score < 0 && t.k !== 'movie' && all.length > 1) {
       h.e ||= t.eps.map(e => fold(e.t));
       const i = h.e.findIndex(e => words.every(w => e.includes(w)));
       if (i >= 0) { score = 4; ep = t.eps[i]; }
@@ -414,27 +439,30 @@ export function search(titles, q) {
   return out.sort((a, b) => a.score - b.score || byName(a.t, b.t));
 }
 
-export const alike = (titles, t, max = 12) => titles.filter(x => x !== t).map(x => [x, x.g.filter(g => t.g.includes(g)).length])
+export const alike = (titles, t, max = 12) => titles.filter(x => x !== t && isAudio(x) === isAudio(t)).map(x => [x, x.g.filter(g => t.g.includes(g)).length])
   .filter(x => x[1]).sort((a, b) => b[1] - a[1] || (b[0].r === t.r) - (a[0].r === t.r) || byName(a[0], b[0])).slice(0, max).map(x => x[0]);
 
 /* ---------- words ---------- */
 export const time = m => { m = Math.max(1, Math.round(m)); return m < 60 ? m + ' min' : Math.floor(m / 60) + 'h' + (m % 60 ? ' ' + m % 60 + 'm' : ''); };
 export const plural = (n, w) => n + ' ' + w + (n === 1 ? '' : 's');
-export const span = t => t.k === 'movie' ? (t.mins ? time(t.mins) : '') : t.seasons.length > 1 ? plural(t.seasons.length, 'season') : plural(t.eps.length, 'episode');
+const total = t => t.eps.every(e => e.mins) ? t.eps.reduce((n, e) => n + e.mins, 0) : 0;
+export const day = s => new Date(s * 1000).toLocaleDateString('en-NZ', { day: 'numeric', month: 'short', ...(new Date(s * 1000).getFullYear() === new Date().getFullYear() ? {} : { year: 'numeric' }) });
+export const span = t => t.k === 'book' ? (total(t) ? time(total(t)) : t.eps.length > 1 ? plural(t.eps.length, 'part') : '') : t.k === 'movie' ? (t.mins ? time(t.mins) : '') : t.seasons.length > 1 ? plural(t.seasons.length, 'season') : plural(t.eps.length, 'episode');
 export const code = (t, i) => {
   const e = t.eps[i], s = t.seasons[e.s]?.s;
+  if (t.k === 'book') return t.eps.length > 1 ? `Part ${i + 1} of ${t.eps.length}` : '';
   return e.n == null ? '' : s ? `S${s} E${e.n}` : s === 0 ? `Special ${e.n}` : `Episode ${e.n}`;
 };
 export const epName = e => {
   const n = e.n == null ? '' : e.n2 ? e.n + '–' + e.n2 : String(e.n);
   return !e.t ? 'Episode ' + (n || '') : n ? `${n}. ${e.t}` : e.t;
 };
-export const timeLeft = st => st.len > st.pos && st.pos > 0 ? time((st.len - st.pos) / 60) + ' left' : '';
+export const timeLeft = st => st.left ? time(st.left / 60) + ' left' : st.len > st.pos && st.pos > 0 ? time((st.len - st.pos) / 60) + ' left' : '';
 
 /** What the player wants: every episode in order, or the one film. */
 export const playlist = t => t.eps.map((e, i) => ({
-  path: e.path, src: e.hls ? direct(split(e.path)[0] + '.m3u8') : media(e.path),
-  title: t.t, sub: t.k === 'movie' ? (t.y ? String(t.y) : '') : [code(t, i), e.t].filter(Boolean).join(', '),
+  path: e.path, ...(isAudio(t) ? { audio: 1, by: t.by, ...(oneSlot(t) ? { slot: t.key, part: i + 1, parts: t.eps.length } : {}) } : {}), src: e.hls ? direct(split(e.path)[0] + '.m3u8') : media(e.path),
+  title: t.t, sub: t.k === 'movie' ? (t.y ? String(t.y) : '') : t.k === 'book' ? e.t || code(t, i) || t.by || '' : [code(t, i), e.t].filter(Boolean).join(', '),
   still: e.still || t.wide || t.poster ? media(e.still || t.wide || t.poster) : null,
   subs: e.subs.map(s => ({ src: media(s.path), label: s.label, lang: s.lang })),
 }));

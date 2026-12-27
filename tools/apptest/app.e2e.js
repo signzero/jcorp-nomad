@@ -2,7 +2,7 @@
 /* The whole app against the stand-in board, the way a family would use it.
 
      node tools/apptest/app.e2e.js                 iPhone, iPad and Mac, then the speed run
-     node tools/apptest/app.e2e.js iphone speed    only those (iphone, ipad, mac, odd, speed)
+     node tools/apptest/app.e2e.js iphone speed    only those (iphone, ipad, mac, listen, odd, speed)
      SHOTS=/some/folder ...                        keep pictures of every screen there
 
    Needs Playwright with Chromium. What should be on screen is worked out from the board's own
@@ -362,12 +362,137 @@ async function odd(browser) {
 const openTitleQuiet = async (page, key) => { await page.evaluate(k => { location.hash = '#/t/' + encodeURIComponent(k); }, key); await sleep(400); };
 const truthSteady = async b => { await b.set('fail=0'); const t = await truth(b); await b.set('fail=0.3'); return t; };
 
+/* ---------- audiobooks and podcasts ---------- */
+async function listen(browser) {
+  part = 'listen';
+  const b = await board('--titles', '12', '--family', '--sound'), noise = [], { ctx, page } = await phone(browser, b, 'iphone', noise);
+  const BOOK = '/Audiobooks/Ngaio Birch/The Lantern Keeper', POD = '/Podcasts/Why Is It Wet';
+  const places = async () => (await b.get('/api/progress?who=1')).items;
+  const heard = p => p.evaluate(() => { const v = document.querySelector('#player audio'); return { t: v.currentTime, d: v.duration, paused: v.paused, rate: v.playbackRate, src: decodeURIComponent(v.currentSrc), name: document.querySelector('.p-name').innerText }; });
+  const sounding = (p, from = 0) => until(async () => { const v = await heard(p); return !v.paused && v.t > from + 0.5 && v; });
+  let second;
+  try {
+    await step('the section', page, async () => {
+      await become(page, 'Mum');
+      await visible(page, 'nav button:has-text("Listen")').waitFor();
+      ok('home stays about films and shows', !(await page.locator('#main').innerText()).includes('Lantern'));
+      await nav(page, 'Listen');
+      await page.locator('#main .grid').first().waitFor();
+      const names = await page.locator('#main .grid .cap').allInnerTexts();
+      ok('every book and podcast once, whatever its files look like', JSON.stringify(names) === JSON.stringify(['Goat on a Boat', 'The Lantern Keeper', 'Midnight Tramline', 'Why Is It Wet?']), names);
+      await layout(page, 'listen', 'iphone');
+    });
+    await step('a book', page, async () => {
+      await openTitle(page, BOOK);
+      ok('its parts by name', /The Lamp Goes Out/.test(await page.locator('#main').innerText()) && await page.locator('#main [data-ep]').count() === 6);
+      await layout(page, 'book', 'iphone');
+      await visible(page, '#main [data-ep="1"]').click();
+      const v = await sounding(page);
+      ok('tapping a part plays it', v && /02 - The Lamp Goes Out\.mp3$/.test(v.src), v || await heard(page));
+      await layout(page, 'audio', 'iphone');
+      await page.locator('[data-do=rate]').click();
+      ok('it can be read faster', (await heard(page)).rate === 1.25, await heard(page));
+      await seek(page, 0.5);
+      await sounding(page, 61);     // the player has let go of that jump, so the next one is ours
+      // the locked screen: the page is hidden but the sound goes on
+      await page.evaluate(() => { Object.defineProperty(document, 'hidden', { value: true, configurable: true }); Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true }); document.dispatchEvent(new Event('visibilitychange')); });
+      await page.evaluate(() => { document.querySelector('#player audio').currentTime = 118; });
+      const n = await until(async () => { const x = await heard(page); return /03 - /.test(x.src) && x.t > 1 && !x.paused && x; }, 12000);
+      ok('hidden, it goes on to the next part, still at that speed', n && n.rate === 1.25, n || await heard(page));
+      await page.evaluate(() => { delete document.hidden; delete document.visibilityState; document.dispatchEvent(new Event('visibilitychange')); });
+      ok('and keeps playing when the screen is back', await until(async () => { const x = await heard(page); return x.t > n.t + 1 && !x.paused; }));
+      await sleep(5500);
+      await closePlayer(page);
+      const at = await until(async () => { const p = (await places()).filter(i => i.f.startsWith('/Audiobooks')); return p.length === 1 && p[0].d === 3 && p; });
+      ok('the board keeps one place for the whole book', at && at[0].f === BOOK && at[0].s === 0 && at[0].p > 3, await places());
+      ok('the page offers part 3', /Resume Part 3 of 6/.test(await visible(page, '#main .acts').innerText()), await visible(page, '#main .acts').innerText());
+      await layout(page, 'book-begun', 'iphone');
+      await nav(page, 'Home');
+      ok('home has it under Keep listening', await visible(page, '#main section:has(h2:text-is("Keep listening")) :text("Lantern")').isVisible());
+      await layout(page, 'home-listening', 'iphone');
+    });
+    await step('on another phone', page, async () => {
+      second = await phone(browser, b, 'iphone', noise);
+      await become(second.page, 'Mum');
+      await openTitle(second.page, BOOK);
+      await visible(second.page, '#main .acts [data-play]:has-text("Resume")').click();
+      const v = await sounding(second.page, 2);
+      ok('it carries on in the same part', v && /03 - /.test(v.src), v || await heard(second.page));
+      await closePlayer(second.page);
+      await visible(second.page, '#main [data-seen]').click();
+      ok('a whole book can be marked finished', await until(async () => (await places()).some(i => i.f === BOOK && i.s === 1)), await places());
+      await visible(second.page, '#main [data-seen]').click();
+      ok('and not finished', await until(async () => !(await places()).some(i => i.f === BOOK)), await places());
+    });
+    await step('the last part', page, async () => {
+      await openTitle(page, BOOK);
+      await visible(page, '#main [data-ep="5"]').click();
+      await sounding(page);
+      await page.evaluate(() => { document.querySelector('#player audio').currentTime = 118; });
+      ok('the player closes at the end of the book', await until(() => page.evaluate(() => document.querySelector('#player').hidden), 12000));
+      ok('and the book is finished', await until(async () => (await places()).some(i => i.f === BOOK && i.s === 1)), await places());
+    });
+    await step('one long file, and discs', page, async () => {
+      await openTitle(page, '/Audiobooks/Sam Rook/Midnight Tramline.m4b');
+      ok('the folder around it is the author', /Sam Rook/.test(await page.locator('#main .meta').innerText()));
+      await visible(page, '#main .acts [data-play]').click();
+      ok('an .m4b plays', await sounding(page), await heard(page));
+      await closePlayer(page);
+      await openTitle(page, '/Audiobooks/Goat on a Boat');
+      ok('two discs are one book of six parts', await page.locator('#main [data-ep]').count() === 6 && /Part 6/.test(await page.locator('#main .eps').innerText()), await page.locator('#main .eps').innerText());
+    });
+    await step('a podcast', page, async () => {
+      await openTitle(page, POD);
+      const names = await page.locator('#main .ep .cap').allInnerTexts();
+      ok('newest first', JSON.stringify(names) === JSON.stringify(['Snow Day?', 'Frogs & Other Swimmers?', 'Rivers?', 'Rain?']), names);
+      await layout(page, 'podcast', 'iphone');
+      await visible(page, '#main .acts [data-play]').click();
+      ok('plays the newest', /Snow Day/.test((await sounding(page)).src), await heard(page));
+      await page.evaluate(() => { document.querySelector('#player audio').currentTime = 118; });
+      ok('then the next one not heard', await until(async () => /Frogs/.test((await heard(page)).src) && !(await heard(page)).paused, 12000), await heard(page));
+      await closePlayer(page);
+      ok('the first is marked, under its own name', await until(async () => (await places()).some(i => i.f === POD + '/2026-12-25 Snow Day.mp3' && i.s === 1)), await places());
+    });
+    await step('a film afterwards', page, async () => {
+      await openTitle(page, (await truth(b)).find(t => t.key.includes('Salt Road')).key);
+      await visible(page, '#main .acts [data-play]').click();
+      const v = await playing(page);
+      ok('has its picture, its controls and normal speed back', v && await page.evaluate(() => { const p = document.querySelector('#player'); return !p.classList.contains('aud') && p.querySelector('[data-do=rate]').hidden && !p.querySelector('[data-do=lock]').hidden && p.querySelector('video').playbackRate === 1 && p.querySelector('audio').paused; }));
+      await closePlayer(page);
+    });
+    await step('search, and the other sizes', page, async () => {
+      await nav(page, 'Search');
+      for (const [q, want] of [['lantern', 'The Lantern Keeper'], ['ngaio', 'The Lantern Keeper'], ['frogs', 'Why Is It Wet?']]) {
+        await page.getByRole('searchbox').fill(q);
+        ok(`"${q}" finds ${want}`, await until(async () => (await page.locator('#found').innerText()).includes(want), 2500), await page.locator('#found').innerText());
+      }
+      for (const [name, width, height] of [['small', 320, 568], ['side', 844, 390], ['ipad', 820, 1180], ['mac', 1440, 900]]) {
+        await page.setViewportSize({ width, height });
+        await nav(page, 'Listen');
+        await page.locator('#main .grid').first().waitFor();
+        await layout(page, 'listen-' + name, 'at');
+        await openTitle(page, BOOK);
+        await layout(page, 'book-' + name, 'at');
+        await visible(page, '#main [data-ep="1"]').click();
+        await sounding(page);
+        await layout(page, 'audio-' + name, 'at');
+        await closePlayer(page);
+      }
+    });
+  } finally {
+    ok('no errors in the console', !noise.length, [...new Set(noise)].join('\n        '));
+    await ctx.close();
+    if (second) await second.ctx.close();
+    b.stop();
+  }
+}
+
 /* ---------- speed: 300 titles over 4 Mbit/s, on a processor slowed four times ---------- */
 async function speed(browser) {
   part = 'speed';
-  const app = path.join(ROOT, 'SD_Card_Template'), shell = ['app.html', ...fs.readdirSync(path.join(app, 'app')).filter(f => /\.(js|css)$/.test(f)).map(f => 'app/' + f)];
+  const app = path.join(ROOT, 'SD_Card_Template'), shell = ['app.html', ...fs.readdirSync(path.join(app, 'app')).filter(f => /\.(js|css)$/.test(f) && f !== 'listen.js').map(f => 'app/' + f)];
   const gz = shell.reduce((n, f) => n + zlib.gzipSync(fs.readFileSync(path.join(app, f)), { level: 9 }).length, 0);
-  ok(`the app itself is ${(gz / 1024).toFixed(1)} KB gzipped, under 60`, gz < 60 * 1024);
+  ok(`what the first screen needs is ${(gz / 1024).toFixed(1)} KB gzipped, under 60`, gz < 60 * 1024);
   const b = await board('--titles', '300', '--slow', '4', '--family'), noise = [];
   for (const k of ['Movies', 'Shows']) console.log(`      index of /${k}: ${Math.round((await b.get('/api/index?path=%2F' + k)).length / 1024)} KB, facts ${Math.round(JSON.stringify(await b.get(`/media?file=%2F${k}%2Fbackseat.json`)).length / 1024)} KB`);
   const ctx = await browser.newContext(SIZES.iphone), page = await ctx.newPage();
@@ -450,11 +575,11 @@ async function speed(browser) {
 }
 
 (async () => {
-  const want = process.argv.slice(2).length ? process.argv.slice(2) : ['iphone', 'ipad', 'mac', 'odd', 'speed'];
+  const want = process.argv.slice(2).length ? process.argv.slice(2) : ['iphone', 'ipad', 'mac', 'listen', 'odd', 'speed'];
   if (SHOTS) fs.mkdirSync(SHOTS, { recursive: true });
   for (const w of want) {
     const browser = await chromium.launch();
-    try { await (w === 'odd' ? odd(browser) : w === 'speed' ? speed(browser) : family(browser, w)); }
+    try { await (w === 'odd' ? odd(browser) : w === 'listen' ? listen(browser) : w === 'speed' ? speed(browser) : family(browser, w)); }
     catch (e) { ok('the run itself', false, e.stack); }
     await browser.close();
   }

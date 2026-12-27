@@ -39,7 +39,7 @@ const pref = {
   document.head.append(l);
 })();
 
-let root, v, $ = {}, fileTrack = null;     // made once
+let root, v, film, sound, $ = {}, fileTrack = null;     // made once: v is whichever of the two is in use
 let P = null;                              // what is open, or null
 let backing = false;                       // our history.back() hasn't landed yet
 
@@ -52,7 +52,7 @@ function build() {
   root.setAttribute('role', 'dialog');
   root.setAttribute('aria-label', 'Player');
   root.innerHTML = `
-<video class="p-vid" playsinline webkit-playsinline x-webkit-airplay="allow" preload="auto"></video>
+<video class="p-vid" playsinline webkit-playsinline x-webkit-airplay="allow" preload="auto"></video><audio preload="auto"></audio>
 <div class="p-cover"></div><div class="p-tap"></div>
 <div class="p-ui">
   <div class="p-top"><button class="p-btn sq" data-do="close" aria-label="Close player">${icon('back')}</button>
@@ -65,7 +65,7 @@ function build() {
     <button data-do="on30" aria-label="Forward 30 seconds">+30</button></div></div>
   <div class="p-bot"><div class="p-bar" role="slider" tabindex="0" aria-label="Position" aria-valuemin="0"><i></i><u class="p-buf"></u><u class="p-pos"></u><b class="p-dot"></b><span class="p-tip" hidden></span></div>
     <div class="p-tm"><span></span><span></span></div>
-    <div class="p-row"><button class="p-btn" data-do="next">${icon('next')}Next episode</button></div></div>
+    <div class="p-row"><button class="p-btn" data-do="rate" aria-label="Speed" hidden></button><button class="p-btn" data-do="next">${icon('next')}<span></span></button></div></div>
 </div>
 <div class="p-subs" hidden><span></span></div>
 <div class="p-spin" role="status" aria-label="Loading" hidden></div>
@@ -74,16 +74,18 @@ function build() {
 <div class="p-menu" role="menu" aria-label="Subtitles" hidden></div>
 <div class="p-lock" hidden><button class="p-hold"><b>Hold to unlock</b></button></div>`;
   const q = s => root.querySelector(s);
-  v = q('video');
+  v = film = q('video');
+  sound = q('audio');
   $ = {
     cover: q('.p-cover'), tap: q('.p-tap'), title: q('.p-name b'), sub: q('.p-name small'), pp: q('.p-pp'),
     subs: q('.p-subs'), line: q('.p-subs span'), subsBtn: q('[data-do=subs]'), full: q('[data-do=full]'),
     bar: q('.p-bar'), buf: q('.p-buf'), pos: q('.p-pos'), dot: q('.p-dot'), tip: q('.p-tip'),
-    at: q('.p-tm span'), left: q('.p-tm span+span'), row: q('.p-row'), spin: q('.p-spin'),
+    at: q('.p-tm span'), left: q('.p-tm span+span'), row: q('.p-row'), rate: q('[data-do=rate]'), more: q('.p-row [data-do=next]'), lockBtn: q('[data-do=lock]'), spin: q('.p-spin'),
     msg: q('.p-msg'), text: q('.p-msg span'), again: q('.p-msg button'), next: q('.p-next'), nextPic: q('.p-next i'), nextIn: q('.p-next small'),
     nextName: q('.p-next b'), menu: q('.p-menu'), lock: q('.p-lock'), hold: q('.p-hold')
   };
-  wireVideo();
+  wireVideo(film);
+  wireVideo(sound);
   wireTouch();
 }
 
@@ -104,10 +106,15 @@ export function openPlayer({ items, index = 0, from = null, onClose, onChange } 
     hash: location.hash, timer: 0, hideAt: 0, lastTick: now(), redo: backing
   };
   root.hidden = false;
-  root.className = '';
+  const aud = !!items[0].audio;
+  root.className = aud ? 'aud' : '';
+  v = aud ? sound : film;
+  $.rate.hidden = !aud;
+  $.more.lastChild.textContent = !aud || !items[0].part ? 'Next episode' : 'Next part';
+  $.lockBtn.hidden = aud;
   $.lock.hidden = true;
   document.documentElement.classList.add('bs-playing');
-  $.full.hidden = !canFull();
+  $.full.hidden = aud || !canFull();
   startItem(me.index, from);              // play() happens in here, still inside the tap
   if (!old) {
     try { history.pushState({ ...(history.state || {}), backseatPlayer: me.id }, ''); me.entry = true; } catch (e) { /* no Back button for it */ }
@@ -120,10 +127,25 @@ export function openPlayer({ items, index = 0, from = null, onClose, onChange } 
   return { close() { if (P === me) finish(); } };
 }
 
+/* A book in many files has one place for the whole book, or a long one would fill the board's
+   400 places by itself: under the book's key, d is the part (from 1) and p the place in it. */
+function placeOf(it) {
+  const x = store.progress(it.slot || it.path);
+  if (!it.slot || !x) return x;
+  return x.s === 0 && x.d === it.part ? { ...x, d: 0 } : { p: 0, d: 0, s: 0, t: x.t };
+}
+function keep(it, { p, d, s }) {
+  if (!it.slot) return store.note(it.path, { p, d, s });
+  const last = it.part === it.parts;
+  store.note(it.slot, s ? { p: 0, d: last ? it.part : it.part + 1, s: last ? 1 : 0 } : { p, d: it.part, s: 0 });
+}
+// a story's last minute isn't credits: sound is finished when it ends
+const over = (p, d) => P.it.audio ? d > 0 && d - p < 5 : isFinished(p, d);
+
 function startItem(index, from) {
-  const it = P.items[index], had = store.progress(it.path);
+  const it = P.items[index], had = placeOf(it);
   P.index = index;
-  const saved = had && had.s !== 1 && had.p > 5 && !isFinished(had.p, had.d) ? had.p : 0;
+  const saved = had && had.s !== 1 && had.p > 5 && (it.audio || !isFinished(had.p, had.d)) ? had.p : 0;
   const start = from == null ? saved : Math.max(0, Number(from) || 0);
   Object.assign(P, {
     it, dur: had && had.d || 0, want: null, place: start, moved: false, played: 0, okSince: null, dead: false, durFrom: null, kick: 0, intent: true, blocked: false, stuck: false,
@@ -139,7 +161,8 @@ function startItem(index, from) {
   $.cover.style.backgroundImage = pic;
   $.cover.classList.remove('off');
   const nx = P.items[index + 1];
-  $.row.hidden = !nx;
+  $.row.hidden = !nx && !it.audio;
+  $.more.hidden = !nx;
   $.next.hidden = true;
   if (nx) {
     $.nextName.textContent = nx.title || '';
@@ -150,8 +173,9 @@ function startItem(index, from) {
   say('');
   $.menu.hidden = true;
   v.src = it.src;
+  if (it.audio) speed();
   run();
-  if (it.path && /^\/media\?/.test(it.src)) better(it);
+  if (!it.audio && it.path && /^\/media\?/.test(it.src)) better(it);
   subsStart();
   mediaInfo();
   paint();
@@ -274,7 +298,7 @@ function settle() {
   const goal = d ? Math.min(w.t, Math.max(0, d - 1)) : w.t;
   if (w.sent && !v.seeking && v.readyState >= 2) {
     const off = v.currentTime - goal;
-    if (off > -4 && off < 4 + (t - w.at) / 1000) {
+    if (off > -4 && off < 4 + (t - w.at) / 1000 * (v.playbackRate || 1)) {
       P.want = null;
       P.place = P.lastCt = v.currentTime;
       P.lastMove = t;
@@ -302,7 +326,7 @@ function save(send) {
   if ((w && w.why === 'resume' && !P.dirty) || P.stuck !== false || !(P.played >= 5 || P.dirty || P.ended)) return;
   const d = length(), p = P.ended ? d : here();
   if (!(d > 0)) return;
-  store.note(P.it.path, { p, d, s: P.ended || isFinished(p, d) ? 1 : 0 });
+  keep(P.it, { p, d, s: P.ended || over(p, d) ? 1 : 0 });
   P.lastNote = now();
   if (send) store.flush();
 }
@@ -312,9 +336,10 @@ function save(send) {
 function catchUp() {
   if (P.dirty || P.ended || now() > P.ask.until) { P.ask = null; return; }
   if (!store.current()) return;
-  const n = store.progress(P.it.path), old = P.ask.t;
+  const n = placeOf(P.it), old = P.ask.t, x = P.it.slot && store.progress(P.it.slot);
   P.ask = null;
-  if (!n || n.t <= old || n.s === 1 || n.p <= 5 || isFinished(n.p, n.d) || Math.abs(n.p - here()) < 10) return;
+  if (x && x.t > old && x.s === 0 && x.d !== P.it.part && P.items[x.d - 1]) { stopItem(true); startItem(x.d - 1, null); return; }   // on another part by now
+  if (!n || n.t <= old || n.s === 1 || n.p <= 5 || over(n.p, n.d) || Math.abs(n.p - here()) < 10) return;
   seekTo(n.p, 'resume');
   P.dirty = false;
 }
@@ -362,11 +387,11 @@ function tick() {
     if (still > DEAD && t - P.lastLife > DEAD) trouble();
   }
   const last = length() - here(), nx = P.items[P.index + 1];
-  $.next.hidden = !(nx && P.moved && !P.want && !P.skip && !P.drag && length() > NEXT_AT * 2 && last <= NEXT_AT);
+  $.next.hidden = !(nx && !P.it.audio && P.moved && !P.want && !P.skip && !P.drag && length() > NEXT_AT * 2 && last <= NEXT_AT);
   if (!$.next.hidden) $.nextIn.textContent = `Next in ${Math.max(0, Math.ceil(last))}`;
   if (nx) $.row.style.visibility = $.next.hidden ? '' : 'hidden';
 
-  const busy = !P.moved || P.drag || !$.menu.hidden || !$.msg.hidden || !P.intent;
+  const busy = P.it.audio || !P.moved || P.drag || !$.menu.hidden || !$.msg.hidden || !P.intent;
   if (!busy && P.hideAt && t > P.hideAt && !P.locked) idle(true);
   if (P.locked && P.lockHideAt && t > P.lockHideAt && !P.holding) { $.lock.classList.add('calm'); P.lockHideAt = 0; }
   drawSubs();
@@ -380,7 +405,7 @@ function trouble(first) {
   if (!P.want && P.place > 1) P.want = { t: P.place, why: 'lost', tries: 0, at: 0, sent: false };
   const gap = RETRY[Math.min(P.tries, RETRY.length - 1)] * 1000;
   P.tries++;
-  if (P.tries > 1) say(first || 'Lost the film. Getting it back.', 'Try again');
+  if (P.tries > 1) say(first || `Lost the ${P.it.audio ? 'sound' : 'film'}. Getting it back.`, 'Try again');
   P.retryAt = now() + gap;
 }
 
@@ -440,6 +465,7 @@ function reload() {
   P.lastMove = P.lastLife = now();
   $.cover.classList.remove('off');
   v.src = P.it.src;
+  if (P.it.audio) speed();
   if (P.intent) run(); else v.load();
 }
 
@@ -461,11 +487,12 @@ function say(text, button, jump) {
 
 /* ---------- the video's own events ---------- */
 
-const floating = () => !!(document.pictureInPictureElement === v || v.webkitPresentationMode === 'picture-in-picture'
+// what may go on playing while the page is out of sight. Sound does, with the screen locked too
+const floating = () => !!((P && P.it.audio) || document.pictureInPictureElement === v || v.webkitPresentationMode === 'picture-in-picture'
   || v.webkitDisplayingFullscreen || v.webkitCurrentPlaybackTargetIsWireless);
 
-function wireVideo() {
-  const on = (names, f) => names.split(' ').forEach(n => v.addEventListener(n, e => { if (P) f(e); }));
+function wireVideo(el) {
+  const on = (names, f) => names.split(' ').forEach(n => el.addEventListener(n, e => { if (P && v === el) f(e); }));
   on('loadedmetadata', () => { subsPick(); });
   on('loadedmetadata loadeddata canplay durationchange seeked playing', () => { settle(); });
   on('progress', () => { P.lastLife = now(); });
@@ -498,6 +525,7 @@ function wireVideo() {
     $.cover.classList.remove('off');
     paint();
   });
+  if (el === sound) return;
   v.addEventListener('webkitbeginfullscreen', () => { if (P) { P.nativeFull = true; drawSubs(); } });
   v.addEventListener('webkitendfullscreen', () => {
     if (!P) return;
@@ -507,6 +535,18 @@ function wireVideo() {
     drawSubs(); wake();
   });
   if (v.textTracks && v.textTracks.addEventListener) v.textTracks.addEventListener('addtrack', () => { if (P) subsPick(); });
+}
+
+/* ---------- how fast a book or podcast is read ---------- */
+
+const RATES = [1, 1.25, 1.5, 1.75, 2, 0.75], RATE = 'backseat:rate';
+function speed(next) {
+  let r = RATES.includes(+pref.get(RATE)) ? +pref.get(RATE) : 1;
+  if (next) pref.set(RATE, r = RATES[(RATES.indexOf(r) + 1) % RATES.length]);
+  v.defaultPlaybackRate = v.playbackRate = r;       // a new address goes back to the default one
+  $.rate.textContent = r + '×';
+  $.rate.setAttribute('aria-label', `Speed ${r}, change`);
+  if (next) mediaState();
 }
 
 /* ---------- drawing ---------- */
@@ -550,6 +590,7 @@ const ACT = {
   back10: () => skip(-10),
   on30: () => skip(30),
   next: goNext,
+  rate: () => speed(true),
   lock,
   full,
   subs: () => { $.menu.hidden = !$.menu.hidden; $.subsBtn.setAttribute('aria-expanded', String(!$.menu.hidden)); if (!$.menu.hidden) subsMenu(); },
@@ -569,7 +610,7 @@ function wireTouch() {
     else if (e.target === $.tap || !e.target.closest('.p-bar,.p-msg,.p-next,.p-menu')) {
       if (!$.menu.hidden) { $.menu.hidden = true; return wake(); }
       if (root.classList.contains('idle')) wake();
-      else if (P.intent && $.msg.hidden) idle(true);
+      else if (P.intent && $.msg.hidden && !P.it.audio) idle(true);
     }
   });
   root.addEventListener('pointermove', e => { if (P && !P.locked && e.pointerType === 'mouse') wake(); });
@@ -701,7 +742,7 @@ function full() {
    upright. The same lines also sit in a text track, which the iPhone's own full-screen
    player and picture in picture show instead. Tracks inside a stream are drawn by Safari. */
 
-const streamTracks = () => Array.from(v.textTracks || []).filter(t => t !== fileTrack && (t.kind === 'subtitles' || t.kind === 'captions'));
+const streamTracks = () => Array.from(P && P.it.audio ? [] : v.textTracks || []).filter(t => t !== fileTrack && (t.kind === 'subtitles' || t.kind === 'captions'));
 const LANG = { en: 'English', mi: 'Māori', fr: 'French', es: 'Spanish', de: 'German', it: 'Italian', ja: 'Japanese', zh: 'Chinese' };
 function subsAll() {
   const name = (label, lang, i) => label || LANG[String(lang || '').slice(0, 2)] || lang || (i ? 'Subtitles ' + (i + 1) : 'Subtitles');
@@ -800,9 +841,10 @@ function subsChoose(k) {
 function mediaInfo() {
   const ms = navigator.mediaSession;
   if (!ms || typeof MediaMetadata === 'undefined') return;
-  const { title, sub, still } = P.it;
+  const { still, audio, by } = P.it, title = audio && P.it.sub || P.it.title, sub = audio ? [P.it.title !== title && P.it.title, by !== title && by].filter(Boolean).join(' · ') : P.it.sub;
   try { ms.metadata = new MediaMetadata({ title: title || '', artist: sub || 'Backseat', artwork: still ? [{ src: new URL(still, location.href).href }] : [] }); } catch (e) { /* no picture then */ }
-  mediaAct('nexttrack', P.items[P.index + 1] ? () => P && goNext() : null);
+  // with a next button an iPhone's lock screen has no room for back 10 and forward 30
+  mediaAct('nexttrack', P.items[P.index + 1] && !audio ? () => P && goNext() : null);
 }
 function mediaAct(name, f) { try { navigator.mediaSession.setActionHandler(name, f); } catch (e) { /* not on this version */ } }
 function mediaKeys(on) {

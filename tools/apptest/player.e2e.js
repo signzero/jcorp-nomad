@@ -200,7 +200,7 @@ const tests = {
     assert.equal(await p.evaluate(() => v.muted), false);
     assert.equal(await p.evaluate(() => store.progress('/Movies/Ep 1.mp4').s), 1);
     assert.match(await p.textContent('.p-name small'), /Ep 2/);
-    await tap(p, '.p-row button'); await p.waitForFunction(() => changed.length === 2); await playing(p);
+    await tap(p, '.p-row [data-do=next]'); await p.waitForFunction(() => changed.length === 2); await playing(p);
     assert.equal(await p.isVisible('.p-row'), false, 'no next on the last one');
     await p.waitForFunction(() => shut.length === 1, null, { timeout: 60000 });
     assert.deepEqual(await p.evaluate(() => shut[0]), [2, true, null]);

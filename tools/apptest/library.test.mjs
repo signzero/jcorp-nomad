@@ -183,3 +183,46 @@ test('a big card stays quick', () => {
   assert.ok(ms < 1500, ms + ' ms');
   console.log(`6000 episodes: ${ms.toFixed(0)} ms, phone copy ${(JSON.stringify(L.pack(titles)).length / 1024).toFixed(0)} KB`);
 });
+
+const listen = await import('../../SD_Card_Template/app/listen.js');
+const made = (steps, paths, facts) => L.runNow(steps(paths.map(path => ({ path, dir: false })), facts)).titles.sort(L.byName);
+const about = ts => ts.map(t => [t.t, t.by, t.eps.map(e => e.t)]);
+
+test('audiobooks in the shapes people have them', () => {
+  const t = made(listen.bookSteps, [
+    '/Audiobooks/Loose One.m4b', '/Audiobooks/Loose One.jpg',
+    '/Audiobooks/Zoo Story/02 - The Door.mp3', '/Audiobooks/Zoo Story/01 - Zoo Story - Arrival.mp3', '/Audiobooks/Zoo Story/10.mp3', '/Audiobooks/Zoo Story/front.png', '/Audiobooks/Zoo Story/.x.mp3',
+    '/Audiobooks/Bea Low/Discs/CD 10/01 Last.mp3', '/Audiobooks/Bea Low/Discs/CD 2/01 First.mp3', '/Audiobooks/Bea Low/Discs/cover.jpg',
+    '/Audiobooks/Cy Oh/One.m4b', '/Audiobooks/Cy Oh/Two.m4b', '/Audiobooks/Cy Oh/Only/Only.m4b', '/Audiobooks/Cy Oh/bad.opus',
+  ]);
+  eq(about(t), [['Discs', 'Bea Low', ['First', 'Last']], ['Loose One', '', ['']], ['One', 'Cy Oh', ['']], ['Only', 'Cy Oh', ['']], ['Two', 'Cy Oh', ['']], ['Zoo Story', '', ['Arrival', 'The Door', '']]]);
+  eq(t.map(x => x.poster), ['/Audiobooks/Bea Low/Discs/cover.jpg', '/Audiobooks/Loose One.jpg', null, null, null, '/Audiobooks/Zoo Story/front.png']);
+  eq(L.unpack(JSON.parse(JSON.stringify(L.pack(t)))), t.map(x => ({ ...x, eps: x.eps.map(({ on, ...e }) => on ? { on, ...e } : e) })));
+  eq(about(made(listen.bookSteps, ['/Audiobooks/Di Ma/Kelp.m4b', '/Audiobooks/Reef/Reef (Unabridged).m4b', '/Audiobooks/Di Ma/Set/x91.m4b'])),
+    [['Kelp', 'Di Ma', ['']], ['Reef', '', ['']], ['Set', 'Di Ma', ['']]]);
+  eq(made(listen.bookSteps, ['/Audiobooks/1984/1984 - 01.mp3', '/Audiobooks/1984/1984 - 02.mp3'])[0].eps.map(e => e.t), ['', '']);
+});
+
+test('one place for a whole book', () => {
+  const [t] = made(listen.bookSteps, [1, 2, 3, 4].map(i => `/Audiobooks/B/0${i} P${i}.mp3`), { titles: { '/Audiobooks/B': { episodes: Object.fromEntries([1, 2, 3, 4].map(i => [`/Audiobooks/B/0${i} P${i}.mp3`, { mins: 10 }])) } } });
+  const st = x => L.stateOf(t, progress(x ? { [t.key]: x } : {}));
+  eq([st().live, st().i, st().done], [false, 0, false]);
+  const s = st({ p: 300, d: 3, s: 0, t: 5 });
+  eq([s.live, s.i, s.pos, s.share, L.timeLeft(s)], [true, 2, 300, 0.625, '15 min left']);
+  assert.equal(st({ p: 0, d: 2, s: 0, t: 5 }).live, true);        // part 1 done, part 2 waiting
+  eq([st({ p: 0, d: 4, s: 1, t: 5 }).done, st({ p: 9, d: 99, s: 0, t: 5 }).i], [true, 3]);
+  eq([0, 1, 2, 3].map(i => L.epStateOf(t, i, s, progress({})).done), [true, true, false, false]);
+  eq(L.playlist(t).map(x => [x.slot, x.part, x.parts]), [1, 2, 3, 4].map(i => ['/Audiobooks/B', i, 4]));
+});
+
+test('podcasts: newest first, told in order when asked', () => {
+  const paths = ['/Podcasts/P/2026-12-01 Old.mp3', '/Podcasts/P/2026-12-20 New. One.mp3', '/Podcasts/P/2025-01-01 First.m4a', '/Podcasts/P/art.jpg'];
+  const [t] = made(listen.podSteps, paths);
+  eq(t.eps.map(e => e.t), ['New. One', 'Old', 'First']); assert.equal(t.poster, '/Podcasts/P/art.jpg');
+  const [o] = made(listen.podSteps, paths, { titles: { '/Podcasts/P': { order: 'old', by: 'Me' } } });
+  eq([o.eps.map(e => e.t), o.by], [['First', 'Old', 'New. One'], 'Me']);
+  const s = L.stateOf(t, progress({ [t.eps[0].path]: { p: 1, d: 9, s: 1, t: 9 }, [t.eps[2].path]: { p: 50, d: 900, s: 0, t: 3 } }));
+  eq([s.live, s.i, s.pos], [true, 2, 50]);
+  const n = L.stateOf(t, progress({ [t.eps[0].path]: { p: 1, d: 9, s: 1, t: 9 } }));
+  eq([n.live, n.i], [false, 1]);
+});

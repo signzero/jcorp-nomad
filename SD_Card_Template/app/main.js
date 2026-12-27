@@ -1,7 +1,7 @@
 // Starts the app, keeps the library fresh, moves between screens and answers taps.
 import { store } from './store.js';
 import { openPlayer } from './player.js';
-import { parseSteps, filmSteps, showSteps, pack, unpack, allowed, stateOf, playlist, media } from './library.js';
+import { parseSteps, filmSteps, showSteps, pack, unpack, allowed, stateOf, playlist, media, oneSlot } from './library.js';
 import * as S from './screens.js';
 import { pictures, drop, hold, soon } from './screens-art.js';
 
@@ -13,14 +13,13 @@ const remember = (k, v) => { try { v === null ? localStorage.removeItem(k) : loc
 const recall = k => { try { return localStorage.getItem(k); } catch { return null; } };
 
 /* ================= the library ================= */
-const BOX = 'bslib:1:', TOO_BIG = 1.1e6;                       // letters, about 2 MB of Safari's 5
-const lib = {
-  Movies: { titles: null, skipped: 0, tags: [], state: 'loading' },
-  Shows: { titles: null, skipped: 0, tags: [], state: 'loading' },
-};
-const roots = Object.keys(lib);
+const BOX = 'bslib:2:', TOO_BIG = 1.1e6;                       // letters, about 2 MB of Safari's 5
+const STEPS = { Movies: filmSteps, Shows: showSteps, Audiobooks: 'bookSteps', Podcasts: 'podSteps' };
+const roots = Object.keys(STEPS);
+const lib = Object.fromEntries(roots.map(k => [k, { titles: null, skipped: 0, tags: [], state: 'loading' }]));
 
 function openBox() {
+  try { for (const k of Object.keys(localStorage)) if (k.startsWith('bslib:') && !k.startsWith(BOX)) localStorage.removeItem(k); } catch { /* blocked */ }
   for (const k of roots) try {
     const b = JSON.parse(recall(BOX + k));
     if (b) Object.assign(lib[k], { titles: unpack(b.t), skipped: b.s, tags: b.tags });
@@ -66,6 +65,10 @@ async function ask(url, tag) {
   }
 }
 
+let tried = 0;
+// some browsers remember that a script was refused, so a second try asks by another name
+const listening = () => import('./listen.js' + (tried ? '?' + tried : '')).catch(() => { tried++; throw down(); });
+
 async function loadRoot(k) {
   const root = '/' + k, me = lib[k], facts = media(root + '/backseat.json'), index = '/api/index?path=' + encodeURIComponent(root);
   const tags = me.titles ? me.tags : [];
@@ -78,7 +81,9 @@ async function loadRoot(k) {
   let json = null;
   if (fx.text) try { json = JSON.parse(fx.text); } catch { /* a broken file is no facts */ }
   const entries = ix.text ? await gently(parseSteps(ix.text, root)) : [];
-  const got = await gently((k === 'Movies' ? filmSteps : showSteps)(entries, json, root));
+  let steps = STEPS[k];
+  if (typeof steps === 'string') steps = entries.length ? (await listening())[steps] : function* () { return { titles: [], skipped: 0 }; };
+  const got = await gently(steps(entries, json, root));
   Object.assign(me, got, { state: 'ok', tags: [ix.tag, fx.failed ? '' : fx.tag] });
   setTimeout(() => (window.requestIdleCallback || (f => f()))(() => fillBox(k)), 1500);
   if (fx.failed) setTimeout(check, 6000);
@@ -194,10 +199,10 @@ function show(moved) {
     if (!c.any || (r === 't' && !t && late)) out = st === 'loading' ? S.waiting() : S.notice(st === 'ok' ? 'empty' : st, c);
     else if (r === 't') out = t ? S.title(c, t, season[t.key]) : S.notice('gone', c);
     else if (!c.titles.length) out = st === 'loading' ? S.waiting() : S.notice(st === 'ok' ? 'level' : st, c);
-    else out = r === 'movies' ? S.browse(c, 'movie') : r === 'shows' ? S.browse(c, 'show') : r === 'search' ? S.finder(c) : S.home(c);
+    else out = r === 'movies' ? S.browse(c, 'movie') : r === 'shows' ? S.browse(c, 'show') : r === 'listen' ? S.listen(c) : r === 'search' ? S.finder(c) : S.home(c);
     into.innerHTML = String(out);
-    name = t ? t.t : { movies: 'Movies', shows: 'Shows', search: 'Search' }[r] || '';
-    const tab = r === 't' ? null : ['movies', 'shows', 'search'].includes(r) ? r : '';
+    name = t ? t.t : { movies: 'Movies', shows: 'Shows', listen: 'Listen', search: 'Search' }[r] || '';
+    const tab = r === 't' ? null : ['movies', 'shows', 'listen', 'search'].includes(r) ? r : '';
     app.classList.toggle('deep', !!t);
     $('nav').innerHTML = String(S.nav(c, tab));
     $('header .me').innerHTML = String(S.meFace(c));
@@ -318,13 +323,16 @@ function say() {
 function play(key, ep, over) {
   const t = c.titles.find(x => x.key === key);
   if (!t || playing) return;
-  const st = stateOf(t, c.get), i = ep ?? st.i, p = c.get(t.eps[i].path);
+  const st = stateOf(t, c.get), i = ep ?? st.i, slot = oneSlot(t), p = slot ? null : c.get(t.eps[i].path);
+  let items = playlist(t), index = i;
+  // after a podcast episode comes the next one they haven't heard
+  if (t.k === 'pod') { items = items.filter((x, j) => j === i || (j > i && c.get(x.path)?.s !== 1)); index = 0; }
   playing = { key };
   hold(true);
   clearInterval(beat);
   try {
     openPlayer({
-      items: playlist(t), index: i, from: over || p?.s === 1 ? 0 : null,
+      items, index, from: over || p?.s === 1 ? 0 : null,
       onClose: at => {
         playing = null;
         if (Number.isInteger(at) && t.eps[at]) season[key] = undefined;
@@ -408,6 +416,7 @@ document.addEventListener('click', e => {
 function mark(on) {
   const t = c.titles.find(x => x.key === keyOf(route));
   if (!t) return;
+  if (oneSlot(t)) return on ? store.note(t.key, { p: 0, d: t.eps.length, s: 1 }) : store.forget(t.key);
   const sn = t.k === 'show' ? season[t.key] ?? t.eps[c.at(t).i].s : 0;
   if (t.k === 'show') season[t.key] = sn;                     // stay on the season that was marked
   for (const e of t.eps) if (e.s === sn) {

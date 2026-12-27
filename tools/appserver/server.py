@@ -28,8 +28,9 @@ import clips  # noqa: E402
 import fakelib  # noqa: E402
 
 PAGES = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "SD_Card_Template"))
+MEDIA = ("/Movies/", "/Shows/", "/Audiobooks/", "/Podcasts/")
 TIMED = (".mp4", ".m4v", ".mov", ".mkv", ".webm", ".ts", ".m2ts", ".avi",
-         ".mp3", ".m4a", ".flac", ".wav", ".ogg", ".opus", ".aac")
+         ".mp3", ".m4a", ".flac", ".wav", ".ogg", ".opus", ".aac", ".m4b")
 # what the board's getMimeType() knows; anything else goes out as octet-stream there too
 MIME = {".html": "text/html", ".js": "application/javascript", ".mjs": "application/javascript",
         ".css": "text/css", ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png",
@@ -37,7 +38,7 @@ MIME = {".html": "text/html", ".js": "application/javascript", ".mjs": "applicat
         ".ico": "image/x-icon", ".m3u8": "application/vnd.apple.mpegurl", ".ndjson": "application/x-ndjson",
         ".wasm": "application/wasm", ".map": "application/json"}
 # and what /media knows (handleRangeRequest)
-MEDIA_MIME = {".mp4": "video/mp4", ".m4v": "video/x-m4v", ".webm": "video/webm", ".m4a": "audio/mp4",
+MEDIA_MIME = {".mp4": "video/mp4", ".m4v": "video/x-m4v", ".webm": "video/webm", ".m4a": "audio/mp4", ".m4b": "audio/mp4",
               ".mp3": "audio/mpeg", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
               ".webp": "image/webp", ".gif": "image/gif"}
 CHUNK = 16384
@@ -142,7 +143,7 @@ def whole(v, low, high):
 
 
 def path_ok(f):
-    return isinstance(f, str) and f.startswith(("/Movies/", "/Shows/")) and len(f.encode("utf-8", "replace")) <= 512
+    return isinstance(f, str) and f.startswith(MEDIA) and len(f.encode("utf-8", "replace")) <= 512
 
 
 class Pipe:
@@ -191,11 +192,21 @@ class Made:
         self.get = library.files.get
         self.names = library.tree.get
 
+    def put(self, path, data):
+        self.drop(path)
+        self.library.add(path, fakelib.Blob(data))
+
+    def drop(self, path):
+        folder, name = path.rsplit("/", 1)
+        if self.library.files.pop(path, None):
+            self.library.tree[folder].remove((name, False))
+
 
 class Board:
     def __init__(self, opts):
         self.opts, self.store = opts, Card(opts.card) if opts.card else Made(
-            fakelib.build(opts.titles, opts.bare, clips.make(opts.cache)))
+            fakelib.build(opts.titles, opts.bare, clips.make(opts.cache), sound=opts.sound))
+        self.parts = {}              # (path, total) -> bytes so far of an upload
         self.pipe, self.people = Pipe(opts.slow), People()
         self.conns, self.fail, self.storage = opts.conns, opts.fail, True
         self.ready_at = time.monotonic() + opts.building
@@ -329,11 +340,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.busy("SD busy")
         if path.startswith("/api/"):
             return self.api(path, q)
+        if path == "/upload-status":
+            blob = board.store.get(q["path"])
+            part = board.parts.get((q["path"], int(q.get("total") or 0)))
+            return self.reply(200, {"size": blob.size if blob else -1, "part": -1 if part is None else len(part), "free": 10**11})
         if path == "/media":
             return self.media("/" + q.get("file", "").lstrip("/"))
         if path in ("/", "/menu"):
             return self.reply(302, Location="/app.html")
-        media = path.startswith(("/Movies/", "/Shows/"))
+        media = path.startswith(MEDIA)
         if ext in TIMED or "Range" in self.headers:
             return self.media(path)
         if media:
@@ -348,7 +363,49 @@ class Handler(BaseHTTPRequestHandler):
         if self.board.fail and random.random() < self.board.fail:
             self.drain()
             return self.busy("SD busy")
-        self.api(unquote(urlsplit(self.path).path), {})
+        path = unquote(urlsplit(self.path).path)
+        if path in ("/upload", "/delete", "/api/reindex"):
+            return self.write(path, {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()})
+        self.api(path, {})
+
+    def write(self, path, q):
+        """/upload (a slice of a file, the way the board takes it), /delete and /api/reindex."""
+        board, n = self.board, int(self.headers.get("Content-Length") or 0)
+        raw = b""
+        while len(raw) < n:
+            piece = self.rfile.read(min(n - len(raw), CHUNK))
+            if not piece:
+                return
+            board.pipe.wait(len(piece))
+            raw += piece
+        if path != "/upload":
+            q = {k: v[0] for k, v in parse_qs(raw.decode()).items()}
+            if path == "/delete":
+                if not board.store.get(q["filename"]):
+                    return self.reply(404, {"error": "File not found"})
+                with board.lock:
+                    board.store.drop(q["filename"])
+            board.indexes.clear()
+            return self.reply(200, {"status": "ok"})
+        head, data = raw.split(b"\r\n\r\n", 1)
+        data = data[:data.rindex(b"\r\n--")]
+        name = re.search(rb'filename="([^"]*)"', head).group(1).decode()
+        full, total, offset = q["dir"] + "/" + name, int(q["total"]), int(q["offset"])
+        if ".." in full or "/" in name:
+            return self.reply(400, {"error": "Invalid path"})
+        if board.store.get(full) and q.get("overwrite") != "1":
+            return self.reply(409, {"error": "File already exists"})
+        have = b"" if offset == 0 else board.parts.get((full, total), b"")
+        if len(have) != offset:
+            return self.reply(409, {"error": "offset", "have": len(have)})
+        have += data
+        board.parts[full, total] = have
+        if len(have) < total:
+            return self.reply(200, {"status": "partial", "have": len(have)})
+        with board.lock:
+            board.store.put(full, board.parts.pop((full, total)))
+        board.indexes.clear()
+        self.reply(200, {"status": "done", "path": full, "size": total})
 
     def do_DELETE(self):
         self.do_GET()
@@ -402,7 +459,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def index(self, q):
         path = "/" + q.get("path", "/").strip("/")
-        if path not in ("/Movies", "/Shows"):
+        if path + "/" not in MEDIA:
             return self.reply(404, {"error": "no index for this path", "path": path})
         if time.monotonic() < self.board.ready_at:
             return self.reply(202, {"status": "building", "path": path})
@@ -471,7 +528,7 @@ class Handler(BaseHTTPRequestHandler):
             if slot is None:
                 return self.busy()
         try:
-            blob = board.store.get(path) if path.startswith(("/Movies/", "/Shows/")) else None
+            blob = board.store.get(path) if path.startswith(MEDIA) else None
             if blob is None:
                 full = os.path.realpath(PAGES + path)
                 if not full.startswith(PAGES + os.sep) or not os.path.isfile(full):
@@ -522,6 +579,7 @@ def main():
     ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 lets a phone on the same Wi-Fi open it")
     ap.add_argument("--titles", type=int, default=40, help="films and shows in the made-up library")
     ap.add_argument("--bare", action="store_true", help="leave out both backseat.json files")
+    ap.add_argument("--sound", action="store_true", help="add audiobooks and podcasts")
     ap.add_argument("--card", metavar="DIR", help="serve a real prepared card folder instead")
     ap.add_argument("--family", action="store_true", help="start with five people and some progress")
     ap.add_argument("--slow", type=float, default=0, metavar="MBIT", help="total speed shared by all connections")

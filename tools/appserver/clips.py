@@ -84,6 +84,18 @@ def clip(folder, name):
     run("bash", ENCODE, "package", os.path.join(folder, "hls-" + name), src)
 
 
+def sound(folder):
+    """Two minutes as an .mp3, and as an .m4b with three chapters."""
+    tone = ("-f", "lavfi", "-i", "sine=f=262:beep_factor=4:r=44100:d=120")
+    run("ffmpeg", "-nostdin", "-v", "error", "-y", *tone, "-c:a", "libmp3lame", "-b:a", "64k", os.path.join(folder, "sound.mp3"))
+    notes = os.path.join(folder, "chapters.txt")
+    with open(notes, "w") as f:
+        f.write(";FFMETADATA1\ntitle=Midnight Tramline\nartist=Sam Rook\n" + "".join(
+            "[CHAPTER]\nTIMEBASE=1/1\nSTART=%d\nEND=%d\ntitle=%s\n" % (a, a + 40, t) for a, t in ((0, "Chapter 1"), (40, "Chapter 2: The Depot"), (80, "The End"))))
+    run("ffmpeg", "-nostdin", "-v", "error", "-y", *tone, "-i", notes, "-map", "0:a", "-map_metadata", "1", "-map_chapters", "1",
+        "-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart", "-f", "mp4", os.path.join(folder, "sound.m4b"))
+
+
 def make(cache=None):
     """Returns {poster, wide, still, blank_poster, vtt, srt, film, episode, short, heavy}."""
     cache = cache or os.path.join(tempfile.gettempdir(), "backseat-appserver")
@@ -111,6 +123,8 @@ def make(cache=None):
                 picture(os.path.join(work, "blank%d.jpg" % i), "400x600", i)
                 picture(os.path.join(work, "wide%d.jpg" % i), "1280x720", i, quality=7)
                 picture(os.path.join(work, "still%d.jpg" % i), "400x225", i, quality=5)
+                picture(os.path.join(work, "square%d.jpg" % i), "600x600", i, quality=5)
+            sound(work)
             open(os.path.join(work, "done"), "w").close()
             try:
                 os.rename(work, folder)
@@ -125,8 +139,9 @@ def make(cache=None):
 
     out = {"vtt": vtt(), "srt": srt(),
            "poster": {row[1]: data("poster%d.jpg" % i) for i, row in enumerate(FILMS + SHOWS)}}
-    for kind, stem in (("blank_poster", "blank"), ("wide", "wide"), ("still", "still")):
+    for kind, stem in (("blank_poster", "blank"), ("wide", "wide"), ("still", "still"), ("square", "square")):
         out[kind] = [data("%s%d.jpg" % (stem, i)) for i in range(12)]
+    out.update(mp3=os.path.join(folder, "sound.mp3"), m4b=os.path.join(folder, "sound.m4b"))
     for name in CLIPS:
         hls = os.path.join(folder, "hls-" + name)
         out[name] = {"mp4": os.path.join(folder, "in", name, "clip.mp4"), "hls": os.path.join(hls, "clip.mp4"),

@@ -13,6 +13,7 @@ packaged by the real `backseat-encode.sh`, and keeps them. All titles are invent
 |---|---|
 | `--titles 300` | size of the made-up library (40) |
 | `--bare` | no `backseat.json`, so no ratings, plots or years |
+| `--sound` | audiobooks and podcasts as well |
 | `--family` | five people with some progress, instead of a first run |
 | `--card DIR` | a real prepared card folder instead of the made-up library |
 | `--slow 4` | 4 Mbit/s in total, shared by every connection |
@@ -36,7 +37,7 @@ real board that writes to flash, and it needs at least one free place among the 
 
 ## The app's tests
 
-    node tools/apptest/app.e2e.js                  iPhone, iPad, Mac, awkward boards, speed
+    node tools/apptest/app.e2e.js                  iPhone, iPad, Mac, listening, awkward boards, speed
     SHOTS=/tmp/shots node tools/apptest/app.e2e.js iphone
 
 It starts its own stand-in boards. Chromium only: Safari's own HLS player, subtitles inside a
@@ -51,6 +52,13 @@ Run it after encoding and packaging. It reads the originals, never writes there,
 plots, ratings, lengths and pictures on the card. Ratings are never guessed: titles without one are
 listed at the end and added to `overrides.json` on the card, where you fill in `G`, `PG` or `M` and
 run it again. `--help` tells the rest. Its tests: `python3 tools/library/test_make_library.py`.
+
+## Podcasts and audiobooks
+
+`tools/listen/listen.py` is a page on a Mac at home, http://localhost:8766: paste a podcast's RSS feed
+and say how many episodes to keep, or drop in an audiobook. The top of the file explains the rest.
+Double-click `Open Listen.command` to start it. Its tests, with a made-up feed and the stand-in
+board: `python3 tools/listen/test_listen.py`.
 
 ## Films and subtitles
 

@@ -102,7 +102,7 @@ class Library:
             rnd.shuffle(self.tree[folder])
 
 
-def build(count, bare, clips, seed=7):
+def build(count, bare, clips, seed=7, sound=False):
     rnd = random.Random(seed)
     lib = Library()
     for bucket in ("/Movies", "/Shows"):
@@ -170,12 +170,41 @@ def build(count, bare, clips, seed=7):
             "title": title, "year": year, "rating": rating, "genres": genres,
             "plot": PLOTS[(i + 2) % len(PLOTS)], "added": 1790000000 + (i * 104729) % 8000000, "episodes": eps})
 
+    if sound:
+        _sound(lib, clips, facts)
+
     if not bare:
         for bucket, titles in facts.items():
             lib.add(bucket + "/backseat.json",
                     Blob(json.dumps({"v": 1, "titles": titles}, ensure_ascii=False, separators=(",", ":")).encode()))
     lib.finish(rnd)
     return lib
+
+
+def _sound(lib, clips, facts):
+    """Audiobooks and podcasts in the shapes people have them in."""
+    mp3, m4b, square = Blob(path=clips["mp3"]), Blob(path=clips["m4b"]), [Blob(b) for b in clips["square"]]
+    book = "/Audiobooks/Ngaio Birch/The Lantern Keeper"
+    eps = {}
+    for i, t in enumerate(["Opening", "The Lamp Goes Out", "Aunt Moana's Map", "Low Tide", "The Second Key", "Home"], 1):
+        p = "%s/%02d - %s.mp3" % (book, i, t)
+        lib.add(p, mp3)
+        eps[p] = {"title": t, "mins": 2}
+    lib.add(book + "/cover.jpg", square[0])
+    facts["/Audiobooks"] = {book: {"title": "The Lantern Keeper", "by": "Ngaio Birch", "rating": "G", "added": 1797000000, "episodes": eps,
+                                   "plot": "The lighthouse has gone dark, and only Pip knows why."}}
+    for d in (1, 2):                                    # nothing known about this one
+        for i in range(1, 4):
+            lib.add("/Audiobooks/Goat on a Boat/CD %d/Track %02d.mp3" % (d, i), mp3)
+    lib.add("/Audiobooks/Sam Rook/Midnight Tramline.m4b", m4b)
+    pod = "/Podcasts/Why Is It Wet"
+    eps = {}
+    for i, (day, t) in enumerate([("2026-12-04", "Rain"), ("2026-12-11", "Rivers"), ("2026-12-18", "Frogs & Other Swimmers"), ("2026-12-25", "Snow Day")]):
+        p = "%s/%s %s.mp3" % (pod, day, t)
+        lib.add(p, mp3)
+        eps[p] = {"title": t + "?", "mins": 2, "plot": "A question from a listener, and a wet answer."}
+    lib.add(pod + "/cover.jpg", square[1])
+    facts["/Podcasts"] = {pod: {"title": "Why Is It Wet?", "by": "Puddle Radio", "rating": "G", "episodes": eps}}
 
 
 def _pick(count, rnd):

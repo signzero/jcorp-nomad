@@ -11,9 +11,9 @@ stays under 60 KB gzipped.
 | Part | Files |
 |---|---|
 | Board | `firmware/**` |
-| Screens | `SD_Card_Template/app.html`, `app/app.css`, `app/main.js`, `app/library.js`, `app/screens*.js`, `app/faces.js` |
+| Screens | `SD_Card_Template/app.html`, `app/app.css`, `app/main.js`, `app/library.js`, `app/listen.js`, `app/screens*.js`, `app/faces.js` |
 | Player | `SD_Card_Template/app/player.js`, `app/player.css`, `app/store.js` |
-| Tools and tests | `tools/library/**`, `tools/appserver/**`, `tools/apptest/**`, `tools/format-test/backseat-encode.sh` |
+| Tools and tests | `tools/library/**`, `tools/appserver/**`, `tools/apptest/**`, `tools/listen/**`, `tools/format-test/backseat-encode.sh` |
 
 ## Board API
 
@@ -69,6 +69,26 @@ Extra facts live in `/Movies/backseat.json` and `/Shows/backseat.json`, both opt
 level 2 and up, and the app says so once on the profile editor. Every other missing fact is simply not
 shown. `added` is what "New on the card" goes by: the index has no dates. Titles with no picture get a drawn card in their own colour with the name on it.
 
+### Listen: audiobooks and podcasts
+
+`/Audiobooks` and `/Podcasts` are optional: with neither, the app has no Listen tab. Each is one
+recursive index like `/Shows`. `app/listen.js` turns them into titles; it is fetched after the
+first screen, so it isn't part of the 60 KB. Plays `mp3 m4a m4b aac flac wav`; `ogg opus wma aax`
+are counted as files that can't be played.
+
+- A folder of files is one book, with its `CD 1`, `CD 2` folders merged. A folder around books is
+  the author. An `.m4b` loose in `/Audiobooks`, or in an author's folder, is a book by itself.
+- Each folder in `/Podcasts` is a podcast. Newest first, by a `2026-12-25 ` at the start of the
+  file name or the episode's `added`.
+- `cover.jpg` (square), `folder.jpg`, or the only picture in the folder.
+- `backseat.json` as above, plus `"by"` (author or maker) and, for a podcast told in order,
+  `"order":"old"`. An episode may have `"added"`.
+- Title keys: the book's or podcast's folder, or the file for a book that is a single loose file.
+
+**A book of several files has one place, not one for each**, or a long book would use up the 400.
+Under the book's title key, `d` is the part (from 1), `p` the seconds into that part, and `s` 1 means
+the whole book is finished. Podcast episodes and one-file books are kept like films.
+
 ## Between the screens and the player
 
 `app/store.js` (player's owner) exports `store`, an `EventTarget`:
@@ -93,9 +113,11 @@ more than the last quarter).
 show is all its episodes in order); `src` is the m3u8 or mp4 address; `from` is a place in
 seconds or null for the saved one. It must be called straight from a tap, so playback may
 start with sound. Returns `{close()}`. It owns `#player`, resume, next episode, screen lock,
-subtitles, full screen and saving. `onChange(index)` runs when the episode changes, `onClose(index)` after it has gone.
+subtitles, full screen and saving. An item with `audio: true` plays in an `<audio>` element, which
+goes on with an iPhone's screen locked, and has a speed button; it may add `by`, and for a book in
+parts `slot` (the title key its place is kept under), `part` and `parts`. `onChange(index)` runs when the episode changes, `onClose(index)` after it has gone.
 
-Router (screens' owner): `#/` home, `#/movies`, `#/shows`, `#/search`, `#/t/<encoded key>`,
+Router (screens' owner): `#/` home, `#/movies`, `#/shows`, `#/listen`, `#/search`, `#/t/<encoded key>`,
 `#/who`. The player adds one history entry, so the phone's Back closes it.
 
 ## Stand-in board

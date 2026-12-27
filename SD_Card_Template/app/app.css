@@ -149,6 +149,10 @@ h2{font-size:21px;font-weight:700;letter-spacing:-.02em;line-height:1.2}
 .little .home section,.home.little section{contain-intrinsic-size:auto 400px}
 .little .go{min-height:60px;font-size:19px;padding:0 30px;border-radius:16px}.little .go svg{width:30px;height:30px}
 
+/* audiobooks and podcasts: covers are square */
+.sq .art,.ep .art.sq{aspect-ratio:1}.ep .art.sq{width:64px}.ep .sq .no{font-size:22px}.ep .sq .seen{top:4px;right:4px;width:20px;height:20px}
+.tall.sq .im{aspect-ratio:1}.disc~.bar{z-index:3}
+
 /* types */
 .cat{position:relative;isolation:isolate;overflow:hidden;width:clamp(170px,44vw,230px);height:88px;border-radius:var(--r);display:flex;align-items:flex-end;padding:12px 14px;font-size:22px;font-weight:800;letter-spacing:-.02em;line-height:1.05;color:#fff}
 .cat::before{content:"";position:absolute;inset:0;z-index:2;background:linear-gradient(90deg,#0c0b0dd9,#0c0b0d40)}

@@ -88,3 +88,15 @@ html.bs-playing,html.bs-playing body{overflow:hidden;overscroll-behavior:none}
   .p-row{position:absolute;right:var(--p-r);bottom:calc(var(--p-b) + 64px);margin:0}
   .p-msg{top:auto;bottom:calc(var(--p-b) + 72px)}}
 @media(prefers-reduced-motion:reduce){#player *{transition:none!important}.p-spin{animation-duration:3s}#player .p-hold.on::before{transition:transform 1.2s linear!important}}
+
+/* a book or podcast: its cover, and the controls always there */
+#player.aud{background:#121113;--mid:calc(100% - var(--p-b) - 194px)}
+.aud .p-vid{display:none}.aud .p-ui{background:none}
+.aud .p-cover,.aud .p-cover.off{opacity:1;inset:calc(var(--p-t) + 66px) var(--p-l) calc(var(--p-b) + 258px);width:auto;height:auto;background-color:#0000}
+.aud .p-cover::after{display:none}
+.aud .p-mid,.aud .p-spin{top:var(--mid)}.aud .p-msg{top:auto;bottom:calc(var(--p-b) + 252px)}
+.aud .p-row{justify-content:space-between}
+@media(max-height:560px){#player.aud{--mid:calc(50% - 16px)}
+  .aud .p-cover,.aud .p-cover.off{inset:calc(var(--p-t) + 60px) auto calc(var(--p-b) + 6px) var(--p-l);width:34%}
+  .aud .p-mid,.aud .p-bot{left:calc(34% + var(--p-l) + 20px);width:auto}.aud .p-bot{margin-left:calc(34% + 20px)}.aud .p-spin{left:calc(67% + 10px)}
+  .aud .p-row{position:static;margin-top:4px}.aud .p-msg{bottom:calc(var(--p-b) + 130px)}}
