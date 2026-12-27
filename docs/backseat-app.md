@@ -113,7 +113,8 @@ more than the last quarter).
 show is all its episodes in order); `src` is the m3u8 or mp4 address; `from` is a place in
 seconds or null for the saved one. It must be called straight from a tap, so playback may
 start with sound. Returns `{close()}`. It owns `#player`, resume, next episode, screen lock,
-subtitles, full screen and saving. An item with `audio: true` plays in an `<audio>` element, which
+subtitles, full screen and saving. On a phone held upright a Sideways button turns the player by
+style sheet, for iPhones with the rotation lock on; the choice is remembered. An item with `audio: true` plays in an `<audio>` element, which
 goes on with an iPhone's screen locked, and has a speed button; it may add `by`, and for a book in
 parts `slot` (the title key its place is kept under), `part` and `parts`. `onChange(index)` runs when the episode changes, `onClose(index)` after it has gone.
 

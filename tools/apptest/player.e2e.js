@@ -336,6 +336,34 @@ const tests = {
     await wait(1500); await hide(false); await playing(p); near(await ct(p), 106, 4);
     return p;
   },
+  async 'turns sideways on an upright phone, and remembers'() {
+    let p = await open({ items: eps().map(x => ({ ...x, subs: [{ src: '/one.en.vtt', lang: 'en', label: 'English' }] })) });
+    await p.setViewportSize({ width: 320, height: 568 });
+    const [l, r] = [await p.locator('[data-do=turn]').boundingBox(), await p.locator('.p-row [data-do=next]').boundingBox()];
+    assert.ok(l.x >= 0 && l.x + l.width + 6 <= r.x && r.x + r.width <= 320, 'the buttons fit a small phone');
+    await p.setViewportSize({ width: 390, height: 844 }); await wait(400); await shot(p, 'upright'); await tap(p, '[data-do=turn]');
+    const box = () => p.locator('#player').boundingBox();
+    assert.deepEqual(await box(), { x: 0, y: 0, width: 390, height: 844 }, 'fills the screen exactly');
+    assert.equal(await p.evaluate(() => v.offsetWidth > v.offsetHeight), true);
+    for (const s of ['[data-do=close]', '[data-do=turn]', '.p-row [data-do=next]', '.p-pp', '.p-bar']) {
+      const b = await p.locator(s).boundingBox();
+      assert.ok(b.x >= 0 && b.y >= 0 && b.x + b.width <= 390 && b.y + b.height <= 844, s + ' is on the screen');
+    }
+    await tap(p, '[data-do=subs]'); await wait(300); await shot(p, 'sideways-menu'); await p.locator('.p-menu button').last().tap();
+    await p.waitForSelector('.p-subs:not([hidden])'); await wait(300); await shot(p, 'sideways');
+    const { b } = await center(p, '.p-bar'); assert.ok(b.height > b.width);
+    await p.touchscreen.tap(b.x + b.width / 2, b.y + b.height * 0.5); await wait(900);
+    near(await ct(p), await p.evaluate(() => v.duration / 2), 3, 'the bar follows the finger down the screen');
+    await p.setViewportSize({ width: 844, height: 390 }); await wait(200);      // turned for real
+    assert.deepEqual(await box(), { x: 0, y: 0, width: 844, height: 390 });
+    assert.equal(await p.locator('[data-do=turn]').isVisible(), false); await shot(p, 'landscape');
+    await p.setViewportSize({ width: 390, height: 844 });
+    await p.locator('#player').evaluate(() => document.querySelector('[data-do=close]').click()); await p.waitForFunction(() => shut.length === 1);
+    await p.click('#go'); await playing(p);
+    assert.equal(await p.evaluate(() => document.querySelector('#player').classList.contains('turned')), true, 'remembered');
+    await tap(p, '[data-do=turn]'); assert.equal(await p.evaluate(() => v.offsetWidth < v.offsetHeight), true);
+    return p;
+  },
   async 'plain MP4 works too'() {
     const p = await open({ items: film({ src: '/src/Film%20One.mp4' }) }, { saved: { '/Movies/Film One.mp4': { p: 300, d: 600, s: 0 } } });
     near(await ct(p), 300, 3); assert.ok(await p.evaluate(() => Math.min(...seen) > 290));

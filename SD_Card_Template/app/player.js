@@ -11,11 +11,11 @@
 import { store, isFinished } from './store.js';
 
 const LOCK_HOLD = 1200, HIDE = 3000, SPIN = 600, SLOW = 8000, DEAD = 20000;
-const RETRY = [1, 2, 4, 8, 15, 30], NEXT_AT = 15, SUBS = 'backseat:subs';
+const RETRY = [1, 2, 4, 8, 15, 30], NEXT_AT = 15, SUBS = 'backseat:subs', TURNED = 'backseat:turned';
 const IC = {
   play: 'M7 4.5v15l12.5-7.5z', pause: 'M6 4h4.5v16H6zM13.5 4H18v16h-4.5z', back: 'M15 5l-7 7 7 7',
   lock: 'M6 11h12v9H6zM8.5 11V8a3.5 3.5 0 0 1 7 0v3', next: 'M5 5v14l10-7zM19 5v14',
-  full: 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5', subs: 'M3 5h18v14H3zM7 11h4M14 11h3M7 15h6M16 15h1', check: 'M4 12.5l5.5 5.5L20 7'
+  full: 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5', turn: 'M3 9h18v10H3zM8 5.5a6 6 0 0 1 8 0M16.5 2.5v3h-3', subs: 'M3 5h18v14H3zM7 11h4M14 11h3M7 15h6M16 15h1', check: 'M4 12.5l5.5 5.5L20 7'
 };
 const icon = (n, f) => `<svg viewBox="0 0 24 24" aria-hidden="true"${f ? ' class="f"' : ''}><path d="${IC[n]}"/></svg>`;
 const clock = s => {
@@ -65,7 +65,7 @@ function build() {
     <button data-do="on30" aria-label="Forward 30 seconds">+30</button></div></div>
   <div class="p-bot"><div class="p-bar" role="slider" tabindex="0" aria-label="Position" aria-valuemin="0"><i></i><u class="p-buf"></u><u class="p-pos"></u><b class="p-dot"></b><span class="p-tip" hidden></span></div>
     <div class="p-tm"><span></span><span></span></div>
-    <div class="p-row"><button class="p-btn" data-do="rate" aria-label="Speed" hidden></button><button class="p-btn" data-do="next">${icon('next')}<span></span></button></div></div>
+    <div class="p-row"><button class="p-btn p-turn" data-do="turn">${icon('turn')}<span></span></button><button class="p-btn" data-do="rate" aria-label="Speed" hidden></button><button class="p-btn" data-do="next">${icon('next')}<span></span></button></div></div>
 </div>
 <div class="p-subs" hidden><span></span></div>
 <div class="p-spin" role="status" aria-label="Loading" hidden></div>
@@ -80,7 +80,7 @@ function build() {
     cover: q('.p-cover'), tap: q('.p-tap'), title: q('.p-name b'), sub: q('.p-name small'), pp: q('.p-pp'),
     subs: q('.p-subs'), line: q('.p-subs span'), subsBtn: q('[data-do=subs]'), full: q('[data-do=full]'),
     bar: q('.p-bar'), buf: q('.p-buf'), pos: q('.p-pos'), dot: q('.p-dot'), tip: q('.p-tip'),
-    at: q('.p-tm span'), left: q('.p-tm span+span'), row: q('.p-row'), rate: q('[data-do=rate]'), more: q('.p-row [data-do=next]'), lockBtn: q('[data-do=lock]'), spin: q('.p-spin'),
+    at: q('.p-tm span'), left: q('.p-tm span+span'), row: q('.p-row'), rate: q('[data-do=rate]'), turn: q('[data-do=turn]'), more: q('.p-row [data-do=next]'), lockBtn: q('[data-do=lock]'), spin: q('.p-spin'),
     msg: q('.p-msg'), text: q('.p-msg span'), again: q('.p-msg button'), next: q('.p-next'), nextPic: q('.p-next i'), nextIn: q('.p-next small'),
     nextName: q('.p-next b'), menu: q('.p-menu'), lock: q('.p-lock'), hold: q('.p-hold')
   };
@@ -110,6 +110,8 @@ export function openPlayer({ items, index = 0, from = null, onClose, onChange } 
   root.className = aud ? 'aud' : '';
   v = aud ? sound : film;
   $.rate.hidden = !aud;
+  $.turn.hidden = aud;
+  turn(!aud && pref.get(TURNED) === '1');
   $.more.lastChild.textContent = !aud || !items[0].part ? 'Next episode' : 'Next part';
   $.lockBtn.hidden = aud;
   $.lock.hidden = true;
@@ -593,6 +595,7 @@ const ACT = {
   rate: () => speed(true),
   lock,
   full,
+  turn: () => { const on = !root.classList.contains('turned'); pref.set(TURNED, on ? '1' : '0'); turn(on); },
   subs: () => { $.menu.hidden = !$.menu.hidden; $.subsBtn.setAttribute('aria-expanded', String(!$.menu.hidden)); if (!$.menu.hidden) subsMenu(); },
   again: () => { const j = $.again.dataset.jump; if (j != null) { say(''); seekTo(Number(j)); } else retryNow(); }
 };
@@ -620,13 +623,17 @@ function wireTouch() {
   root.addEventListener('touchstart', e => { if (P && P.locked && e.cancelable) e.preventDefault(); }, { passive: false });
 
   /* scrubbing: the time follows the finger, the film moves once when it lifts */
-  const at = e => { const r = $.bar.getBoundingClientRect(); return Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * length(); };
+  const along = e => {      // how far along the bar, and how long the bar is; sideways it runs down the screen
+    const r = $.bar.getBoundingClientRect();
+    return r.height > r.width ? [e.clientY - r.top, r.height] : [e.clientX - r.left, r.width];
+  };
+  const at = e => { const [x, w] = along(e); return Math.max(0, Math.min(1, x / w)) * length(); };
   const show = e => {
     P.drag.t = at(e);
-    const r = $.bar.getBoundingClientRect(), half = 40;
+    const [x, w] = along(e), half = 40;
     $.tip.hidden = false;
     $.tip.textContent = clock(P.drag.t);
-    $.tip.style.left = Math.max(half, Math.min(r.width - half, e.clientX - r.left)) + 'px';
+    $.tip.style.left = Math.max(half, Math.min(w - half, x)) + 'px';
     paint();
   };
   const end = go => e => {
@@ -735,6 +742,13 @@ function full() {
     else if ((document.fullscreenEnabled || document.webkitFullscreenEnabled) && elementFull()) { const r = elementFull().call(root); if (r && r.catch) r.catch(() => {}); }
     else if (v.webkitEnterFullscreen && v.readyState >= 1) v.webkitEnterFullscreen();
   } catch (e) { /* not right now */ }
+}
+
+/* An iPhone with its rotation lock on never turns the page, so the player can turn itself. The
+   style sheet only does it while the screen is upright: turn the phone for real and it's normal. */
+function turn(on) {
+  root.classList.toggle('turned', on);
+  $.turn.lastChild.textContent = on ? 'Upright' : 'Sideways';
 }
 
 /* ---------- subtitles ----------

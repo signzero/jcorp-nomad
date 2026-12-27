@@ -89,6 +89,20 @@ html.bs-playing,html.bs-playing body{overflow:hidden;overscroll-behavior:none}
   .p-msg{top:auto;bottom:calc(var(--p-b) + 72px)}}
 @media(prefers-reduced-motion:reduce){#player *{transition:none!important}.p-spin{animation-duration:3s}#player .p-hold.on::before{transition:transform 1.2s linear!important}}
 
+/* sideways on an upright screen, for phones with the rotation lock on. The player's left edge is the screen's top */
+.p-turn{display:none!important}
+@media(orientation:portrait) and (pointer:coarse){
+  #player .p-turn:not([hidden]){display:inline-flex!important;margin-right:auto}
+  #player .p-row{gap:8px}
+  #player:not(.turned):not(.aud) .p-row .p-btn{padding:0 12px}
+  #player.turned{inset:0 auto auto 0;width:100vh;width:100dvh;height:100vw;transform-origin:0 0;transform:translateX(100vw) rotate(90deg);
+    --p-t:10px;--p-b:8px;--p-l:max(16px,env(safe-area-inset-top,0px));--p-r:max(16px,env(safe-area-inset-bottom,0px))}
+  .turned .p-subs{top:auto;bottom:calc(var(--p-b) + 6px)}
+  #player.turned:not(.idle):not(.locked) .p-subs{transform:translateY(-94px)}
+  .turned .p-row{margin-top:0}
+  .turned .p-msg{top:auto;bottom:calc(var(--p-b) + 124px)}
+  .turned .p-next{bottom:calc(var(--p-b) + 124px)}}
+
 /* a book or podcast: its cover, and the controls always there */
 #player.aud{background:#121113;--mid:calc(100% - var(--p-b) - 194px)}
 .aud .p-vid{display:none}.aud .p-ui{background:none}
